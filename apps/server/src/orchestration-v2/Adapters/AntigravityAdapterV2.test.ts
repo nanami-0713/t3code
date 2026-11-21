@@ -23,11 +23,15 @@ import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
+
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -1271,6 +1275,451 @@ describe("AntigravityAdapterV2 session system prompt", () => {
           assert.notInclude(append, "systemPrompt");
           assert.include(sent, "<pull_request_linking>");
         }
+      }).pipe(Effect.provide(layerSession)),
+  );
+});
+
+describe("AntigravityAdapterV2 post-settle wakes", () => {
+  const makeWakeHarness = Effect.fnUntraced(function* (options: {
+    readonly name: string;
+    readonly runtimeMode?: "full-access" | "approval-required";
+  }) {
+    const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const path = yield* Path.Path;
+    const crypto = yield* SecureRandom.SecureRandom;
+    const mockAgentPath = yield* path.fromFileUrl(
+      new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
+    );
+    type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+    let sessionUpdateHandler: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+    let requestPermissionHandler:
+      | Parameters<RuntimeService["handleRequestPermission"]>[0]
+      | undefined;
+    let onOutgoingResponse: ((requestId: string) => Effect.Effect<void>) | undefined;
+    const promptGate = yield* Deferred.make<EffectAcpSchema.PromptResponse>();
+    const promptStarted = yield* Deferred.make<void>();
+    const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
+      [];
+    const instanceId = ProviderInstanceId.make(`antigravity-wake-${options.name}`);
+    const adapter = yield* makeAntigravityAdapterV2({
+      instanceId,
+      selfInvocation: yield* resolveSelfInvocation(),
+      continuationRequests: {
+        offer: (request) =>
+          Effect.sync(() => {
+            continuationRequests.push(request);
+          }),
+      },
+      makeRuntime: (input) =>
+        Effect.sync(() => {
+          onOutgoingResponse = input.onOutgoingResponse;
+        }).pipe(
+          Effect.andThen(
+            makeAntigravityAcpRuntime({
+              ...input,
+              childProcessSpawner,
+              spawn: {
+                command: process.execPath,
+                args: [mockAgentPath],
+                cwd: input.cwd,
+                env: { T3_ACP_ANTIGRAVITY: "1", T3_ACP_HANG_PROMPT_FOREVER: "1" },
+              },
+            }),
+          ),
+          Effect.provideService(SecureRandom.SecureRandom, crypto),
+          Effect.map((runtime): RuntimeService => ({
+            ...runtime,
+            handleSessionUpdate: (handler) =>
+              Effect.sync(() => {
+                sessionUpdateHandler = handler;
+              }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+            handleRequestPermission: (handler) =>
+              Effect.sync(() => {
+                requestPermissionHandler = handler;
+              }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+            prompt: () =>
+              Deferred.succeed(promptStarted, undefined).pipe(
+                Effect.andThen(Deferred.await(promptGate)),
+              ),
+          })),
+        ),
+      withProcess: (_stop, task) => task,
+      defaultModel: Effect.undefined,
+    });
+    const threadId = ThreadId.make(`thread-ag-wake-${options.name}`);
+    const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: options.runtimeMode ?? "full-access",
+      interactionMode: "default",
+      cwd: process.cwd(),
+    });
+    const modelSelection = { instanceId, model: "gemini-test-low" } as const;
+    const session = yield* adapter.openSession({
+      threadId,
+      providerSessionId: ProviderSessionId.make(`provider-session-ag-wake-${options.name}`),
+      modelSelection,
+      runtimePolicy,
+    });
+    const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+    yield* session.events.pipe(
+      Stream.runForEach((event) => Queue.offer(events, event)),
+      Effect.forkScoped,
+    );
+    const providerThread = yield* session.ensureThread({
+      threadId,
+      modelSelection,
+      runtimePolicy,
+    });
+    const sessionId = providerThread.nativeThreadRef?.nativeId ?? "mock-session-1";
+    const startTurn = (input: {
+      readonly ordinal: number;
+      readonly continuation?: boolean;
+      readonly text?: string;
+    }) =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        return yield* session.startTurn({
+          appThread: {
+            createdBy: "user",
+            creationSource: "web",
+            id: threadId,
+            projectId: ProjectId.make(`project-ag-wake-${options.name}`),
+            title: `Antigravity wake ${options.name}`,
+            providerInstanceId: instanceId,
+            modelSelection,
+            runtimeMode: options.runtimeMode ?? "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: providerThread.id,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          threadId,
+          runId: RunId.make(`run-ag-wake-${options.name}-${input.ordinal}`),
+          runOrdinal: input.ordinal,
+          providerTurnOrdinal: input.ordinal,
+          attemptId: RunAttemptId.make(`attempt-ag-wake-${options.name}-${input.ordinal}`),
+          rootNodeId: NodeId.make(`node-ag-wake-${options.name}-${input.ordinal}`),
+          providerThread,
+          message: {
+            createdBy: input.continuation ? "agent" : "user",
+            creationSource: input.continuation ? "provider" : "web",
+            messageId: MessageId.make(`message-ag-wake-${options.name}-${input.ordinal}`),
+            text: input.text ?? (input.continuation ? "Background task completed." : "Run build"),
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+      });
+
+    return {
+      session,
+      sessionId,
+      events,
+      promptGate,
+      promptStarted,
+      continuationRequests,
+      startTurn,
+      emitUpdate: (update: EffectAcpSchema.SessionUpdate) =>
+        sessionUpdateHandler!({ sessionId, update }),
+      requestPermission: (
+        params: Omit<EffectAcpSchema.RequestPermissionRequest, "sessionId">,
+        requestId = "perm-req-1",
+      ) =>
+        requestPermissionHandler!({ sessionId, ...params }, {
+          requestId,
+          method: "session/request_permission",
+        } as never),
+      acknowledgeResponse: (requestId = "perm-req-1") => onOutgoingResponse!(requestId),
+    };
+  });
+
+  it.effect(
+    "detaches open background commands on settle, hydrates their late result on Turn 1, and wakes Turn 2 on out-of-turn output",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness({ name: "detached-command" });
+        yield* harness.startTurn({ ordinal: 1 }).pipe(Effect.forkScoped);
+        yield* Deferred.await(harness.promptStarted);
+
+        // Background command stays in_progress when Turn 1 settles; daemon stays running indefinitely.
+        yield* harness.emitUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "call_bg_1",
+          title: "Running run_command",
+          kind: "execute",
+          status: "in_progress",
+          rawInput: { CommandLine: "vp build" },
+        });
+        yield* harness.emitUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "call_daemon_1",
+          title: "Running run_command",
+          kind: "execute",
+          status: "in_progress",
+          rawInput: { CommandLine: "vp dev", IsDaemon: true },
+        });
+        // Subagent launches stay running until turn completion and must not block Turn 1 settlement.
+        yield* harness.emitUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "call_subagent_1",
+          title: "Running invoke_subagent",
+          kind: "other",
+          status: "completed",
+          rawOutput: "Launched background research subagent.",
+        });
+        yield* Deferred.succeed(harness.promptGate, { stopReason: "end_turn" });
+
+        let turn1Status: string | null = null;
+        let bgStatusAtSettle: string | null = null;
+        while (turn1Status === null) {
+          const event = yield* Queue.take(harness.events);
+          if (
+            event.type === "turn_item.updated" &&
+            event.turnItem.nativeItemRef?.nativeId === "call_bg_1"
+          ) {
+            bgStatusAtSettle = event.turnItem.status;
+          }
+          if (event.type === "turn.terminal" && event.runOrdinal === 1) {
+            turn1Status = event.status;
+          }
+        }
+        assert.equal(turn1Status, "completed");
+        assert.equal(bgStatusAtSettle, "running");
+        assert.isDefined(harness.session.hasPendingBackgroundWork);
+        assert.isTrue(yield* harness.session.hasPendingBackgroundWork!);
+
+        // Post-settle completion hydrates Turn 1's command row without opening an empty wake yet.
+        yield* harness.emitUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_bg_1",
+          status: "completed",
+          rawOutput: { combinedOutput: "Build succeeded\n", exitCode: 0 },
+        });
+        let hydratedOutput = "";
+        let hydratedExitCode: number | undefined;
+        let hydratedRunId = "";
+        while (hydratedOutput.length === 0) {
+          const event = yield* Queue.take(harness.events);
+          if (
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "command_execution" &&
+            event.turnItem.nativeItemRef?.nativeId === "call_bg_1" &&
+            event.turnItem.status === "completed"
+          ) {
+            hydratedOutput = event.turnItem.output ?? "";
+            hydratedExitCode = event.turnItem.exitCode;
+            hydratedRunId = event.turnItem.runId ?? "";
+          }
+        }
+        assert.include(hydratedOutput, "Build succeeded");
+        assert.equal(hydratedExitCode, 0);
+        assert.equal(hydratedRunId, "run-ag-wake-detached-command-1");
+        assert.lengthOf(harness.continuationRequests, 0);
+        // Only the daemon remains running, so idle eviction is no longer pinned.
+        assert.isFalse(yield* harness.session.hasPendingBackgroundWork!);
+
+        // Out-of-turn wake from sendOutOfTurnStepUpdates buffers thought and offers continuation on reply.
+        yield* harness.emitUpdate({
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Checking the completed build." },
+        });
+        assert.lengthOf(harness.continuationRequests, 0);
+        yield* harness.emitUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Build finished cleanly." },
+        });
+        assert.lengthOf(harness.continuationRequests, 1);
+        assert.equal(
+          harness.continuationRequests[0]?.notification?.summary,
+          'Command "vp build" finished (exit 0)',
+        );
+
+        yield* harness.startTurn({ ordinal: 2, continuation: true });
+        yield* TestClock.adjust("3 seconds");
+        let turn2Status: string | null = null;
+        let wakeAssistantText = "";
+        while (turn2Status === null) {
+          const event = yield* Queue.take(harness.events);
+          if (event.type === "message.updated" && event.message.role === "assistant") {
+            wakeAssistantText = event.message.text;
+          }
+          if (event.type === "turn.terminal" && event.runOrdinal === 2) {
+            turn2Status = event.status;
+          }
+        }
+        assert.equal(turn2Status, "completed");
+        assert.include(wakeAssistantText, "Build finished cleanly.");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "wakes a continuation turn for post-settle permission prompts and holds across post-tool TTFT",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness({
+          name: "post-settle-permission",
+          runtimeMode: "approval-required",
+        });
+        yield* harness.startTurn({ ordinal: 1 }).pipe(Effect.forkScoped);
+        yield* Deferred.await(harness.promptStarted);
+        yield* Deferred.succeed(harness.promptGate, { stopReason: "end_turn" });
+
+        while (true) {
+          const event = yield* Queue.take(harness.events);
+          if (event.type === "turn.terminal" && event.runOrdinal === 1) break;
+        }
+
+        // Antigravity wakes out of turn, thinks, starts a gated tool, and asks for permission.
+        yield* harness.emitUpdate({
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Need to inspect logs." },
+        });
+        yield* harness.emitUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "call_wake_perm_1",
+          title: "Running run_command",
+          kind: "execute",
+          status: "pending",
+          rawInput: { CommandLine: "cat build.log" },
+        });
+        const permissionFiber = yield* harness
+          .requestPermission({
+            toolCall: {
+              toolCallId: "call_wake_perm_1",
+              title: "Run command?",
+              kind: "execute",
+              status: "pending",
+              rawInput: { CommandLine: "cat build.log" },
+            },
+            options: [
+              { optionId: "allow-once", name: "Allow", kind: "allow_once" },
+              { optionId: "deny-once", name: "Deny", kind: "reject_once" },
+            ],
+          })
+          .pipe(Effect.forkScoped);
+
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        assert.lengthOf(harness.continuationRequests, 1);
+
+        // Orchestrator starts continuation Turn 2; approval card attaches instead of failing with -32603.
+        yield* harness.startTurn({ ordinal: 2, continuation: true });
+        let approvalRequestId:
+          | Extract<
+              ProviderAdapter.ProviderAdapterV2Event,
+              { type: "runtime_request.updated" }
+            >["runtimeRequest"]["id"]
+          | null = null;
+        while (approvalRequestId === null) {
+          const event = yield* Queue.take(harness.events);
+          if (
+            event.type === "runtime_request.updated" &&
+            event.runtimeRequest.status === "pending"
+          ) {
+            approvalRequestId = event.runtimeRequest.id;
+          }
+        }
+
+        // Waiting 10s for user approval must not prematurely finalize Turn 2.
+        yield* TestClock.adjust("10 seconds");
+        yield* Effect.yieldNow;
+        const responseFiber = yield* harness.session
+          .respondToRuntimeRequest({
+            requestId: approvalRequestId,
+            decision: "accept",
+          })
+          .pipe(Effect.forkScoped);
+        const permissionResponse = yield* Fiber.join(permissionFiber);
+        assert.deepEqual(permissionResponse, {
+          outcome: { outcome: "selected", optionId: "allow-once" },
+        });
+        yield* harness.acknowledgeResponse("perm-req-1");
+        yield* Fiber.join(responseFiber);
+
+        // Tool completes, then Gemini thinks for 12s (longer than 3s, within 20s post-tool window).
+        yield* harness.emitUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_wake_perm_1",
+          status: "completed",
+          rawOutput: { combinedOutput: "OK\n", exitCode: 0 },
+        });
+        yield* TestClock.adjust("12 seconds");
+        yield* Effect.yieldNow;
+
+        yield* harness.emitUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Logs verified OK." },
+        });
+        yield* TestClock.adjust("3 seconds");
+
+        let turn2Status: string | null = null;
+        let finalReply = "";
+        while (turn2Status === null) {
+          const event = yield* Queue.take(harness.events);
+          if (event.type === "message.updated" && event.message.role === "assistant") {
+            finalReply = event.message.text;
+          }
+          if (event.type === "turn.terminal" && event.runOrdinal === 2) {
+            turn2Status = event.status;
+          }
+        }
+        assert.equal(turn2Status, "completed");
+        assert.include(finalReply, "Logs verified OK.");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "auto-approves full-access post-settle permission prompts even while another background command is still running",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness({
+          name: "full-access-concurrent-wake",
+          runtimeMode: "full-access",
+        });
+        yield* harness.startTurn({ ordinal: 1 }).pipe(Effect.forkScoped);
+        yield* Deferred.await(harness.promptStarted);
+        yield* harness.emitUpdate({
+          sessionUpdate: "tool_call",
+          toolCallId: "call_still_running",
+          title: "Running run_command",
+          kind: "execute",
+          status: "in_progress",
+          rawInput: { CommandLine: "long-task" },
+        });
+        yield* Deferred.succeed(harness.promptGate, { stopReason: "end_turn" });
+
+        while (true) {
+          const event = yield* Queue.take(harness.events);
+          if (event.type === "turn.terminal" && event.runOrdinal === 1) break;
+        }
+        assert.isTrue(yield* harness.session.hasPendingBackgroundWork!);
+
+        // Another task wakes Antigravity in full-access mode while call_still_running is still active.
+        const response = yield* harness.requestPermission({
+          toolCall: {
+            toolCallId: "call_wake_auto_1",
+            title: "Run command?",
+            kind: "execute",
+            status: "pending",
+          },
+          options: [{ optionId: "allow-once", name: "Allow", kind: "allow_once" }],
+        });
+        assert.deepEqual(response, { outcome: { outcome: "selected", optionId: "allow-once" } });
+
+        yield* harness.emitUpdate({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "First task done; still waiting on long-task." },
+        });
+        assert.lengthOf(harness.continuationRequests, 1);
       }).pipe(Effect.provide(layerSession)),
   );
 });

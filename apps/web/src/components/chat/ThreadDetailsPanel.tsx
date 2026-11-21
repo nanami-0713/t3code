@@ -284,10 +284,29 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 />
               ) : null}
 
-              {visible.usage ? <ThreadDetailsUsage {...props.usage} /> : null}
-
               {visible.context && props.usage.contextWindow ? (
-                <ThreadDetailsContext usage={props.usage.contextWindow} />
+                <ThreadDetailsContext
+                  usage={props.usage.contextWindow}
+                  latestTurn={props.usage.latestTurn}
+                  sessionCacheHitPercent={props.usage.sessionCacheHitPercent}
+                  sessionCacheTurnCount={props.usage.sessionCacheTurnCount}
+                  turnCount={props.usage.turnCount}
+                  toolCallCount={props.usage.toolCallCount}
+                  skillCount={props.usage.skillCount}
+                  onCompactContext={props.usage.onCompactContext}
+                  compactDisabled={props.usage.compactDisabled}
+                />
+              ) : null}
+
+              {visible.usage ? (
+                <ThreadDetailsUsage
+                  providerInstanceId={props.usage.providerInstanceId}
+                  activeModel={props.usage.activeModel}
+                  providers={props.usage.providers}
+                  sources={props.usage.sources}
+                  onRefreshQuota={props.usage.onRefreshQuota}
+                  isRefreshingQuota={props.usage.isRefreshingQuota}
+                />
               ) : null}
 
               {/* Shown only when no section above has content, so an emptied card can be refilled. */}

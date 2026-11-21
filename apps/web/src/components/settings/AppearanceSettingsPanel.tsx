@@ -355,6 +355,7 @@ export function AppearanceSettingsPanel() {
             // Environment identification's search result lands on this section.
             "appearance-interface",
             searchableSetting("composer-context").id,
+            searchableSetting("chat-telemetry").id,
           ]}
         >
           <SettingsRow
@@ -474,6 +475,31 @@ export function AppearanceSettingsPanel() {
                   updateSettings({ persistComposerContextStrip: Boolean(checked) })
                 }
                 aria-label="Keep composer context visible in active threads"
+              />
+            }
+          />
+          <SettingsRow
+            {...searchableSetting("chat-telemetry")}
+            description="Show context window, subscription quota, and per-turn TTFT / TPS metrics."
+            resetAction={
+              settings.chatTelemetryEnabled !== DEFAULT_UNIFIED_SETTINGS.chatTelemetryEnabled ? (
+                <SettingResetButton
+                  label="chat telemetry"
+                  onClick={() =>
+                    updateSettings({
+                      chatTelemetryEnabled: DEFAULT_UNIFIED_SETTINGS.chatTelemetryEnabled,
+                    })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <Switch
+                checked={settings.chatTelemetryEnabled}
+                onCheckedChange={(checked) =>
+                  updateSettings({ chatTelemetryEnabled: Boolean(checked) })
+                }
+                aria-label="Show chat telemetry"
               />
             }
           />

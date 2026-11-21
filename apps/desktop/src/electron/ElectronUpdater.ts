@@ -1,13 +1,23 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
+import * as Electron from "electron";
 import { AppImageUpdater, autoUpdater } from "electron-updater";
+
+import {
+  createLocalMacUpdater,
+  isLocalDirFeedOptions,
+  type LocalDirFeedOptions,
+  type LocalMacUpdaterInstance,
+} from "../updates/LocalMacUpdater.ts";
 
 type AutoUpdater = typeof autoUpdater;
 type SpawnLog = (cmd: string, args?: Array<string>, ...rest: Array<unknown>) => Promise<boolean>;
+type ActiveUpdaterDelegate = AutoUpdater | LocalMacUpdaterInstance;
 
 // Electron holds the AppImage runtime's keepalive pipe and some files without O_CLOEXEC; a
 // relaunched AppImage inherits them, so old runtimes and FUSE mounts never exit. bash (AppRun
@@ -28,7 +38,7 @@ const relaunchWithoutInheritedDescriptors = (updater: AppImageUpdater) => {
   };
 };
 
-export type ElectronUpdaterFeedUrl = Parameters<AutoUpdater["setFeedURL"]>[0];
+export type ElectronUpdaterFeedUrl = Parameters<AutoUpdater["setFeedURL"]>[0] | LocalDirFeedOptions;
 
 export class ElectronUpdaterCheckForUpdatesError extends Schema.TaggedError<ElectronUpdaterCheckForUpdatesError>()(
   "ElectronUpdaterCheckForUpdatesError",
@@ -100,82 +110,146 @@ export class ElectronUpdater extends Context.Service<
   }
 >()("@t3tools/desktop/electron/ElectronUpdater") {}
 
+let activeUpdater: ActiveUpdaterDelegate | null = null;
+const registeredListeners = new Map<string, Set<(...args: Array<unknown>) => void>>();
+
+const getActiveUpdater = (): ActiveUpdaterDelegate => (activeUpdater ??= autoUpdater);
+
+const attachListenerTo = (
+  target: ActiveUpdaterDelegate,
+  eventName: string,
+  listener: (...args: Array<unknown>) => void,
+) => {
+  (
+    target as unknown as {
+      on: (eventName: string, listener: (...args: Array<unknown>) => void) => void;
+    }
+  ).on(eventName, listener);
+};
+
+const detachListenerFrom = (
+  target: ActiveUpdaterDelegate,
+  eventName: string,
+  listener: (...args: Array<unknown>) => void,
+) => {
+  (
+    target as unknown as {
+      removeListener: (eventName: string, listener: (...args: Array<unknown>) => void) => void;
+    }
+  ).removeListener(eventName, listener);
+};
+
+const switchActiveUpdater = (nextUpdater: ActiveUpdaterDelegate) => {
+  if (activeUpdater === nextUpdater) return;
+  for (const [eventName, listeners] of registeredListeners) {
+    for (const listener of listeners) {
+      if (activeUpdater !== null) {
+        detachListenerFrom(activeUpdater, eventName, listener);
+      }
+      attachListenerTo(nextUpdater, eventName, listener);
+    }
+  }
+  activeUpdater = nextUpdater;
+};
+
 /** @public */
 export const make = ElectronUpdater.of({
-  setFeedURL: Effect.fn("ElectronUpdater.setFeedURL")(function (options) {
-    return Effect.suspend(() => {
-      autoUpdater.setFeedURL(options);
-      return Effect.void;
-    });
+  setFeedURL: Effect.fn("ElectronUpdater.setFeedURL")(function* (options) {
+    const platform = yield* HostProcess.Platform;
+    const processArch = yield* HostProcess.Architecture;
+    const execPath = yield* HostProcess.ExecutablePath;
+    if (isLocalDirFeedOptions(options) && platform === "darwin") {
+      const localUpdater = createLocalMacUpdater({
+        feedDir: options.dir,
+        getCurrentVersion: () => Electron.app.getVersion(),
+        getExecPath: () => execPath,
+        getProcessArch: () => processArch,
+        isRunningUnderArm64Translation: () => Electron.app.runningUnderARM64Translation === true,
+        quitApp: () => Electron.app.quit(),
+      });
+      switchActiveUpdater(localUpdater);
+      return;
+    }
+    switchActiveUpdater(autoUpdater);
+    autoUpdater.setFeedURL(options as Parameters<AutoUpdater["setFeedURL"]>[0]);
   }),
   setAutoDownload: Effect.fn("ElectronUpdater.setAutoDownload")(function (value) {
     return Effect.suspend(() => {
-      autoUpdater.autoDownload = value;
+      getActiveUpdater().autoDownload = value;
       return Effect.void;
     });
   }),
   setAutoInstallOnAppQuit: Effect.fn("ElectronUpdater.setAutoInstallOnAppQuit")(function (value) {
     return Effect.suspend(() => {
-      autoUpdater.autoInstallOnAppQuit = value;
+      getActiveUpdater().autoInstallOnAppQuit = value;
       return Effect.void;
     });
   }),
   setChannel: Effect.fn("ElectronUpdater.setChannel")(function (channel) {
     return Effect.suspend(() => {
-      autoUpdater.channel = channel;
+      getActiveUpdater().channel = channel;
       return Effect.void;
     });
   }),
   setAllowPrerelease: Effect.fn("ElectronUpdater.setAllowPrerelease")(function (value) {
     return Effect.suspend(() => {
-      autoUpdater.allowPrerelease = value;
+      getActiveUpdater().allowPrerelease = value;
       return Effect.void;
     });
   }),
-  allowDowngrade: Effect.sync(() => autoUpdater.allowDowngrade),
+  allowDowngrade: Effect.sync(() => getActiveUpdater().allowDowngrade),
   setAllowDowngrade: Effect.fn("ElectronUpdater.setAllowDowngrade")(function (value) {
     return Effect.suspend(() => {
-      autoUpdater.allowDowngrade = value;
+      getActiveUpdater().allowDowngrade = value;
       return Effect.void;
     });
   }),
   setFullChangelog: Effect.fn("ElectronUpdater.setFullChangelog")(function (value) {
     return Effect.suspend(() => {
-      autoUpdater.fullChangelog = value;
+      getActiveUpdater().fullChangelog = value;
       return Effect.void;
     });
   }),
   setDisableDifferentialDownload: Effect.fn("ElectronUpdater.setDisableDifferentialDownload")(
     function (value) {
       return Effect.suspend(() => {
-        autoUpdater.disableDifferentialDownload = value;
+        getActiveUpdater().disableDifferentialDownload = value;
         return Effect.void;
       });
     },
   ),
   checkForUpdates: Effect.suspend(() => {
-    const channel = autoUpdater.channel;
+    const target = getActiveUpdater();
+    const channel = target.channel;
     return Effect.tryPromise({
-      try: () => autoUpdater.checkForUpdates(),
+      try: async () => {
+        await target.checkForUpdates();
+      },
       catch: (cause) => new ElectronUpdaterCheckForUpdatesError({ channel, cause }),
-    }).pipe(Effect.asVoid);
+    });
   }),
   downloadUpdate: Effect.suspend(() => {
-    const channel = autoUpdater.channel;
+    const target = getActiveUpdater();
+    const channel = target.channel;
     return Effect.tryPromise({
-      try: () => autoUpdater.downloadUpdate(),
+      try: async () => {
+        await target.downloadUpdate();
+      },
       catch: (cause) => new ElectronUpdaterDownloadUpdateError({ channel, cause }),
-    }).pipe(Effect.asVoid);
+    });
   }),
   quitAndInstall: Effect.fn("ElectronUpdater.quitAndInstall")(function ({
     isSilent,
     isForceRunAfter,
   }) {
     return Effect.suspend(() => {
-      const channel = autoUpdater.channel;
-      if (autoUpdater instanceof AppImageUpdater) relaunchWithoutInheritedDescriptors(autoUpdater);
+      const target = getActiveUpdater();
+      const channel = target.channel;
+      if (target instanceof AppImageUpdater) {
+        relaunchWithoutInheritedDescriptors(target);
+      }
       return Effect.try({
-        try: () => autoUpdater.quitAndInstall(isSilent, isForceRunAfter),
+        try: () => target.quitAndInstall(isSilent, isForceRunAfter),
         catch: (cause) =>
           new ElectronUpdaterQuitAndInstallError({
             channel,
@@ -187,18 +261,24 @@ export const make = ElectronUpdater.of({
     });
   }),
   on: Effect.fn("ElectronUpdater.on")(function (eventName, listener) {
-    const eventTarget = autoUpdater as unknown as {
-      on: (eventName: string, listener: (...args: Array<unknown>) => void) => void;
-      removeListener: (eventName: string, listener: (...args: Array<unknown>) => void) => void;
-    };
     const untypedListener = listener as unknown as (...args: Array<unknown>) => void;
     return Effect.acquireRelease(
       Effect.sync(() => {
-        eventTarget.on(eventName, untypedListener);
+        const listeners = registeredListeners.get(eventName) ?? new Set();
+        listeners.add(untypedListener);
+        registeredListeners.set(eventName, listeners);
+        attachListenerTo(getActiveUpdater(), eventName, untypedListener);
       }),
       () =>
         Effect.sync(() => {
-          eventTarget.removeListener(eventName, untypedListener);
+          const listeners = registeredListeners.get(eventName);
+          listeners?.delete(untypedListener);
+          if (listeners && listeners.size === 0) {
+            registeredListeners.delete(eventName);
+          }
+          if (activeUpdater !== null) {
+            detachListenerFrom(activeUpdater, eventName, untypedListener);
+          }
         }),
     ).pipe(Effect.asVoid);
   }),

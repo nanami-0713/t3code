@@ -1437,4 +1437,45 @@ describe("DesktopUpdates under a managed policy", () => {
       }),
     ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
   });
+
+  it.effect("configures local-dir macOS feeds and re-checks when latest-mac.json changes", () => {
+    let manifestStat: { readonly size: number; readonly mtimeMs: number } | undefined;
+    const harness = makeHarness({
+      platform: "darwin",
+      env: { T3CODE_DESKTOP_MOCK_UPDATES: "false" },
+      appUpdateYml: "provider: local-dir\ndir: ~/.t3/local-updates\n",
+      statFile: (path) =>
+        path.endsWith("/.t3/local-updates/latest-mac.json") ? manifestStat : undefined,
+    });
+
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const updates = yield* DesktopUpdates.DesktopUpdates;
+        yield* updates.configure;
+
+        const state = yield* updates.getState;
+        assert.isTrue(state.enabled);
+        assert.equal(state.status, "idle");
+        assert.deepEqual(harness.feedUrls(), [
+          {
+            provider: "local-dir",
+            dir: `/tmp/t3-desktop-updates-home-${process.pid}/.t3/local-updates`,
+          },
+        ]);
+
+        // Startup poller fires at 15s; no manifest yet so local watcher does not duplicate it.
+        yield* TestClock.adjust("15 seconds");
+        assert.equal(harness.checkCount(), 1);
+
+        // Publishing latest-mac.json triggers a fresh check on the next watcher tick.
+        manifestStat = { size: 512, mtimeMs: 1_700_000_000_000 };
+        yield* TestClock.adjust("15 seconds");
+        assert.equal(harness.checkCount(), 2);
+
+        // Unchanged manifest does not re-trigger checks.
+        yield* TestClock.adjust("15 seconds");
+        assert.equal(harness.checkCount(), 2);
+      }),
+    ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
+  });
 });

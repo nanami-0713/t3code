@@ -576,6 +576,22 @@ export interface AcpAdapterV2Flavor {
     readonly appendOutput: string;
   }>;
   readonly isPersistentBackgroundTool?: (toolCall: AcpToolCallState) => boolean;
+  /**
+   * Detach still-running background commands when a turn completes, rather than eagerly
+   * tracking every command mid-turn. Used by agents like Antigravity whose `run_command`
+   * only reveals itself as async by outliving `session/prompt`.
+   */
+  readonly detachOpenCommandsOnTurnCompletion?: boolean;
+  /**
+   * Allow post-settle wakes to offer a continuation turn even while another detached
+   * background command or daemon is still running.
+   */
+  readonly allowWakeWithRunningBackgroundTasks?: boolean;
+  /**
+   * Extended quiet-window debounce for continuation turns whose latest activity was a tool
+   * update or thought chunk (before assistant text streams after the tool).
+   */
+  readonly postSettleToolFollowupDebounce?: Duration.Input;
   readonly isProviderWakeNotification?: (
     notification: EffectAcpSchema.SessionNotification,
   ) => boolean;
@@ -1533,6 +1549,8 @@ interface ActiveAcpTurn {
   readonly promptStarted: Deferred.Deferred<void, never>;
   promptUsage: EffectAcpSchema.Usage | undefined;
   backgroundFinalizeGeneration: number;
+  /** True on a continuation turn after tool/thought activity until assistant text streams. */
+  continuationAwaitingFollowup: boolean;
   /** The agent's own id for this turn's prompt, from `forkFromTurn.nativeTurnId`. */
   nativePromptId: string | undefined;
   /** Clock millis of the prompt's last progress, for `promptInactivityTimeout`. */
@@ -4019,13 +4037,35 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const status = toolStatus(tool.status);
             if (status === "pending" || status === "running") return true;
           }
-          for (const subagent of context.subagents.values()) {
-            if (acpSubagentStatusBlocksTurnSettlement(subagent.task.status)) {
-              return true;
+          if (flavor.subagentsIdleOnTurnCompletion !== true) {
+            for (const subagent of context.subagents.values()) {
+              if (acpSubagentStatusBlocksTurnSettlement(subagent.task.status)) {
+                return true;
+              }
             }
           }
           return false;
         };
+
+        const hasOpenContinuationWork = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+          if (!acpIsProviderContinuationMessage(context.input.message)) return false;
+          if (openAgentRequests.size > 0) return true;
+          if ((yield* Ref.get(pendingRuntimeRequests)).size > 0) return true;
+          if (context.continuationAwaitingFollowup) {
+            for (const tool of context.tools.values()) {
+              const status = toolStatus(tool.status);
+              if (status !== "pending" && status !== "running" && status !== "waiting") continue;
+              if (
+                tool.backgroundCommandTaskId !== undefined &&
+                context.persistentBackgroundTaskIds.has(tool.backgroundCommandTaskId)
+              ) {
+                continue;
+              }
+              return true;
+            }
+          }
+          return false;
+        });
 
         const hasSurvivingBackgroundWork = (context: ActiveAcpTurn): boolean =>
           [...context.toolCallIdsByBackgroundTaskId.values()].some((toolCallId) => {
@@ -4042,7 +4082,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           Effect.fnUntraced(function* (context: ActiveAcpTurn) {
             if (!flavor.deferFinalizeForBackgroundWork) return;
             if (!context.promptSettled || context.finalized) return;
-            if (hasDeferredBackgroundWork(context)) return;
+            if (hasDeferredBackgroundWork(context) || (yield* hasOpenContinuationWork(context)))
+              return;
             yield* scheduleDeferredFinalize(context);
           });
 
@@ -4115,7 +4156,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const backgroundTaskId = flavor.extractBackgroundTaskId?.(normalized);
           const backgroundCommandTaskId =
             flavor.isBackgroundCommandTool?.(normalized) === true
-              ? backgroundTaskId
+              ? (backgroundTaskId ?? previous?.backgroundCommandTaskId)
               : previous?.backgroundCommandTaskId;
           if (
             backgroundCommandTaskId !== undefined &&
@@ -4143,6 +4184,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ? toolCall
               : { ...toolCall, backgroundCommandTaskId },
           );
+          if (
+            context.promptSettled &&
+            flavor.postSettleToolFollowupDebounce !== undefined &&
+            acpIsProviderContinuationMessage(context.input.message)
+          ) {
+            context.continuationAwaitingFollowup = true;
+          }
           if (
             followsAgentWorkState &&
             projectedStatus === undefined &&
@@ -4961,7 +5009,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (
             postSettleContinuationEnabled &&
             (yield* Ref.get(activeSessionId)) === sessionId &&
-            (yield* Ref.get(runningBackgroundTaskIds)).size === 0 &&
+            (flavor.allowWakeWithRunningBackgroundTasks === true ||
+              (yield* Ref.get(runningBackgroundTaskIds)).size === 0) &&
             (yield* Ref.get(wakeBuffer)).some((notification) =>
               acpPostSettleContinuationOfferEvidence(notification, flavor),
             )
@@ -5015,8 +5064,28 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             (turn) => turn.tools.get(update.toolCallId)?.backgroundCommandTaskId !== undefined,
           );
           if (owner === undefined) return false;
+          const previous = owner.tools.get(update.toolCallId);
+          const previousStatus = previous === undefined ? undefined : toolStatus(previous.status);
           for (const event of parseSessionUpdateEvent(notification).events) {
             if (event._tag === "ToolCallUpdated") yield* emitTool(owner, event.toolCall);
+          }
+          const updated = owner.tools.get(update.toolCallId);
+          const nextStatus = updated === undefined ? undefined : toolStatus(updated.status);
+          const detachedTaskId = updated?.backgroundCommandTaskId;
+          if (
+            detachedTaskId !== undefined &&
+            (nextStatus === "completed" || nextStatus === "failed")
+          ) {
+            yield* markBackgroundTaskEnded(detachedTaskId);
+            if (previousStatus === "pending" || previousStatus === "running") {
+              const exitCode = commandExitCode(updated?.data.rawOutput ?? updated?.data.content);
+              yield* recordWakeReport(detachedTaskId, {
+                kind: "command",
+                outcome: nextStatus,
+                ...(updated?.command ? { label: updated.command } : {}),
+                ...(exitCode !== undefined ? { exitCode } : {}),
+              });
+            }
           }
           return true;
         });
@@ -5082,7 +5151,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }
             }
           }
-          const backgroundWorkRunning = (yield* Ref.get(runningBackgroundTaskIds)).size > 0;
+          const backgroundWorkRunning =
+            flavor.allowWakeWithRunningBackgroundTasks === true
+              ? false
+              : (yield* Ref.get(runningBackgroundTaskIds)).size > 0;
           const handledInTurnCount = (yield* Ref.get(handledBackgroundTaskIdsInActiveTurn)).size;
           // Chunks carry no task id: while an unpolled completion awaits its report, keep them.
           const isInTurnHandledAgentChatter =
@@ -5256,7 +5328,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         });
 
         const awaitRequestTurn = Effect.fnUntraced(function* (generation: number) {
-          if (!followsAgentWorkState) return true;
+          if (!followsAgentWorkState && !postSettleContinuationEnabled) return true;
           while (true) {
             const waiting = yield* runRuntimeCallbackAtGeneration(
               generation,
@@ -5730,6 +5802,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             case "agent_message_chunk": {
               const text = acpContentBlockDisplayText(update.content);
               if (text !== undefined) {
+                if (text.trim().length > 0) {
+                  context.continuationAwaitingFollowup = false;
+                }
                 const startsNewAssistantSegment = context.assistant.current === null;
                 if (context.pendingInjectedReport.size > 0) {
                   const reportedTaskIds = [...context.pendingInjectedReport];
@@ -5749,6 +5824,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             case "agent_thought_chunk": {
               const text = acpContentBlockDisplayText(update.content);
               if (text !== undefined) {
+                if (
+                  context.promptSettled &&
+                  flavor.postSettleToolFollowupDebounce !== undefined &&
+                  acpIsProviderContinuationMessage(context.input.message)
+                ) {
+                  context.continuationAwaitingFollowup = true;
+                }
                 yield* appendText(context, "reasoning", text, update.messageId);
               }
               break;
@@ -5763,6 +5845,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   return display === undefined ? [] : [display];
                 })
                 .join("\n");
+              if (update.sessionUpdate === "agent_message" && text.trim().length > 0) {
+                context.continuationAwaitingFollowup = false;
+              } else if (
+                update.sessionUpdate === "agent_thought" &&
+                context.promptSettled &&
+                flavor.postSettleToolFollowupDebounce !== undefined &&
+                acpIsProviderContinuationMessage(context.input.message)
+              ) {
+                context.continuationAwaitingFollowup = true;
+              }
               yield* replaceText(
                 context,
                 update.sessionUpdate === "user_message"
@@ -6223,7 +6315,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         const updated = new Map(current);
                         updated.delete(String(requestId));
                         return updated;
-                      }),
+                      }).pipe(
+                        Effect.andThen(
+                          Ref.get(activeTurn).pipe(
+                            Effect.flatMap((active) =>
+                              active === null ? Effect.void : rearmDeferredFinalize(active),
+                            ),
+                          ),
+                        ),
+                      ),
                     ).pipe(Effect.asVoid),
                   ),
                 );
@@ -6893,14 +6993,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
                 request: EffectAcpSchema.RequestPermissionRequest = params,
               ) => (flavor.permissionDisposition ?? acpPermissionDisposition)(policy, request);
-              if (followsAgentWorkState && dispositionFor(latestRuntimePolicy) === "ask") {
+              const canDeferRequestTurn = followsAgentWorkState || postSettleContinuationEnabled;
+              if (canDeferRequestTurn && dispositionFor(latestRuntimePolicy) === "ask") {
                 if (!(yield* awaitRequestTurn(handlerGeneration)))
                   return { outcome: { outcome: "cancelled" } } as const;
               }
               const admitted = yield* runRuntimeCallbackAtGeneration(
                 handlerGeneration,
                 Effect.gen(function* () {
-                  const context = followsAgentWorkState
+                  const context = canDeferRequestTurn
                     ? yield* Ref.get(activeTurn)
                     : yield* activeContext;
                   // Kiro sends the tool's kind on its `tool_call` and leaves it
@@ -6982,7 +7083,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       const updated = new Map(current);
                       updated.delete(String(requestId));
                       return updated;
-                    }),
+                    }).pipe(
+                      Effect.andThen(
+                        Ref.get(activeTurn).pipe(
+                          Effect.flatMap((active) =>
+                            active === null ? Effect.void : rearmDeferredFinalize(active),
+                          ),
+                        ),
+                      ),
+                    ),
                   ).pipe(Effect.asVoid),
                 ),
               );
@@ -8056,6 +8165,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
           }
           if (settledStatus === "completed") {
+            if (flavor.detachOpenCommandsOnTurnCompletion === true && !directStopQuarantine) {
+              for (const [toolCallId, tool] of context.tools) {
+                const status = toolStatus(tool.status);
+                if (status !== "pending" && status !== "running") continue;
+                if (tool.backgroundCommandTaskId !== undefined) continue;
+                if (flavor.isBackgroundCommandTool?.(tool) !== true) continue;
+                const taskId = flavor.extractBackgroundTaskId?.(tool) ?? toolCallId;
+                const persistent = flavor.isPersistentBackgroundTool?.(tool) === true;
+                context.tools.set(toolCallId, { ...tool, backgroundCommandTaskId: taskId });
+                context.toolCallIdsByBackgroundTaskId.set(taskId, toolCallId);
+                context.backgroundCommands.set(taskId, null);
+                if (persistent) {
+                  context.persistentBackgroundTaskIds.add(taskId);
+                } else {
+                  yield* setBackgroundTaskRunning(taskId, true);
+                }
+              }
+            }
             yield* terminalizeOpenForegroundTools(context);
           } else if (settledStatus === "interrupted") {
             yield* terminalizeOpenRunOwnedItems(context, {
@@ -8210,7 +8337,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             postSettleContinuationEnabled &&
             settledStatus === "completed" &&
             !directStopQuarantine &&
-            (yield* Ref.get(runningBackgroundTaskIds)).size === 0 &&
+            (flavor.allowWakeWithRunningBackgroundTasks === true ||
+              (yield* Ref.get(runningBackgroundTaskIds)).size === 0) &&
             (yield* Ref.get(wakeBuffer)).some((notification) =>
               acpPostSettleContinuationOfferEvidence(notification, flavor),
             )
@@ -8229,11 +8357,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         scheduleDeferredFinalize = Effect.fn("scheduleDeferredFinalize")(function* (context) {
           if (!flavor.deferFinalizeForBackgroundWork) return;
           if (!context.promptSettled || context.finalized || context.interrupted) return;
-          if (hasDeferredBackgroundWork(context)) return;
+          if (hasDeferredBackgroundWork(context) || (yield* hasOpenContinuationWork(context)))
+            return;
+          const debounce =
+            acpIsProviderContinuationMessage(context.input.message) &&
+            context.continuationAwaitingFollowup &&
+            flavor.postSettleToolFollowupDebounce !== undefined
+              ? flavor.postSettleToolFollowupDebounce
+              : ACP_DEFERRED_FINALIZE_DEBOUNCE;
           context.backgroundFinalizeGeneration += 1;
           const generation = context.backgroundFinalizeGeneration;
           yield* Effect.gen(function* () {
-            yield* Effect.sleep(ACP_DEFERRED_FINALIZE_DEBOUNCE);
+            yield* Effect.sleep(debounce);
             if (
               context.finalized ||
               context.interrupted ||
@@ -8241,14 +8376,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ) {
               return;
             }
-            if (hasDeferredBackgroundWork(context)) return;
+            if (hasDeferredBackgroundWork(context) || (yield* hasOpenContinuationWork(context)))
+              return;
             const status = context.promptSettledStatus ?? "completed";
             yield* finalizeTurn(context, status);
           }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
-          yield* (
-            options.testHooks?.onDeferredFinalizeScheduled?.(ACP_DEFERRED_FINALIZE_DEBOUNCE) ??
-              Effect.void
-          );
+          yield* options.testHooks?.onDeferredFinalizeScheduled?.(debounce) ?? Effect.void;
         });
 
         const promptInactivityPaused = Effect.fn("AcpAdapterV2.promptInactivityPaused")(function* (
@@ -8684,6 +8817,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               promptStarted,
               promptUsage: undefined,
               backgroundFinalizeGeneration: 0,
+              continuationAwaitingFollowup: false,
               nativePromptId: undefined,
               lastProgressAt: 0,
               inactivityWatchdog: undefined,

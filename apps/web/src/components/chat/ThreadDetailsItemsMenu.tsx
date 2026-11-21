@@ -15,6 +15,7 @@ import {
 /** Menu body that shows and hides thread details items. The card's context menu and Settings share it. */
 export function ThreadDetailsItemsMenuItems() {
   const visibility = useClientSettings(resolveThreadDetailsVisibility);
+  const chatTelemetryEnabled = useClientSettings((settings) => settings.chatTelemetryEnabled);
   return (
     <>
       <MenuGroup>
@@ -35,7 +36,7 @@ export function ThreadDetailsItemsMenuItems() {
       </MenuGroup>
       <MenuSeparator />
       <MenuItem
-        disabled={isDefaultThreadDetailsVisibility(visibility)}
+        disabled={isDefaultThreadDetailsVisibility(visibility, chatTelemetryEnabled)}
         onClick={() => updateClientSettings(RESET_THREAD_DETAILS_ITEMS)}
       >
         Reset to default

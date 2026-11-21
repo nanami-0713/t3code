@@ -428,6 +428,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/appearance",
   },
   {
+    id: "chat-telemetry",
+    title: "Chat telemetry",
+    to: "/settings/appearance",
+    searchTerms: ["context window tokens tps ttft speed latency subscription quota usage limits"],
+  },
+  {
     id: "project-grouping",
     title: msg("Project grouping"),
     to: "/settings/general",

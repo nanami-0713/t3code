@@ -60,6 +60,8 @@ import {
   type SpawnedProcess as ClaudeSpawnedProcess,
   type SDKAssistantMessage,
   type SDKAPIRetryMessage,
+  type SDKContextUsage,
+  type SDKControlGetContextUsageResponse,
   type SDKMessage,
   type SDKRateLimitInfo,
   type SDKResultMessage,
@@ -94,6 +96,9 @@ import {
 } from "@t3tools/shared/claudeCompaction";
 import {
   type ChatAttachment,
+  type ContextUsageBreakdown,
+  type ContextUsageCategory,
+  type ContextUsageCategoryKind,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   ClaudeSettings,
   TrimmedNonEmptyString,
@@ -297,6 +302,61 @@ function claudeMessageInputTokens(usage: {
   );
 }
 
+const VALID_CONTEXT_USAGE_CATEGORY_KINDS = new Set<ContextUsageCategoryKind>([
+  "used",
+  "free",
+  "buffer",
+  "deferred",
+]);
+
+function normalizeNonNegativeInt(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.round(value);
+}
+
+export function extractClaudeContextBreakdown(
+  raw: SDKControlGetContextUsageResponse | SDKContextUsage | null | undefined,
+): ContextUsageBreakdown | undefined {
+  if (raw == null || !Array.isArray(raw.categories)) return undefined;
+  const categories: ContextUsageCategory[] = [];
+  for (const row of raw.categories) {
+    if (!row || typeof row !== "object") continue;
+    const name = typeof row.name === "string" ? row.name.trim().slice(0, 128) : "";
+    const tokens = normalizeNonNegativeInt(row.tokens);
+    const kind = row.kind as ContextUsageCategoryKind;
+    if (!name || tokens === undefined || !VALID_CONTEXT_USAGE_CATEGORY_KINDS.has(kind)) continue;
+    const rawId =
+      "id" in row && typeof row.id === "string" ? row.id.trim().slice(0, 64) : undefined;
+    categories.push({
+      ...(rawId ? { id: rawId } : {}),
+      name,
+      tokens,
+      kind,
+    });
+  }
+  if (categories.length === 0) return undefined;
+
+  const mcpTools =
+    "mcpTools" in raw ? raw.mcpTools : "mcp_tools" in raw ? raw.mcp_tools : undefined;
+  const memoryFiles =
+    "memoryFiles" in raw ? raw.memoryFiles : "memory_files" in raw ? raw.memory_files : undefined;
+  const agents = "agents" in raw ? raw.agents : undefined;
+  const skills = "skills" in raw ? raw.skills : undefined;
+  const skillCount = Array.isArray(skills)
+    ? skills.length
+    : skills && typeof skills === "object" && "includedSkills" in skills
+      ? normalizeNonNegativeInt(skills.includedSkills)
+      : undefined;
+
+  return {
+    categories,
+    ...(Array.isArray(mcpTools) ? { mcpToolCount: mcpTools.length } : {}),
+    ...(Array.isArray(memoryFiles) ? { memoryFileCount: memoryFiles.length } : {}),
+    ...(Array.isArray(agents) ? { customAgentCount: agents.length } : {}),
+    ...(skillCount !== undefined ? { skillCount } : {}),
+  };
+}
+
 export function claudeProviderTurnTokenUsage(
   usage: {
     readonly input_tokens: number;
@@ -309,6 +369,7 @@ export function claudeProviderTurnTokenUsage(
   updatedAt: string,
   autoCompactWindow = "",
   requestedAt?: DateTime.Utc,
+  contextBreakdown?: ContextUsageBreakdown,
 ) {
   const inputTokens = claudeMessageInputTokens(usage);
   const outputTokens = usage.output_tokens;
@@ -328,6 +389,7 @@ export function claudeProviderTurnTokenUsage(
     ...(promptCacheTtlMs === undefined ? {} : { promptCacheTtlMs }),
     ...claudeAutoCompactThreshold(autoCompactWindow, maxTokens),
     ...(promptCacheExpiresAt === undefined ? {} : { promptCacheExpiresAt }),
+    ...(contextBreakdown === undefined ? {} : { contextBreakdown }),
     updatedAt,
   };
 }
@@ -696,6 +758,10 @@ export interface ClaudeAgentSdkQuerySession {
   }) => Effect.Effect<unknown, ClaudeAgentSdkQueryRunnerError>;
   readonly listPermissionRules: Effect.Effect<
     ReadonlyArray<ClaudePermissionRule>,
+    ClaudeAgentSdkQueryRunnerError
+  >;
+  readonly getContextUsage?: Effect.Effect<
+    SDKControlGetContextUsageResponse | null,
     ClaudeAgentSdkQueryRunnerError
   >;
   readonly interrupt: Effect.Effect<void, ClaudeAgentSdkQueryRunnerError>;
@@ -1896,6 +1962,16 @@ export const layerQueryRunner: Layer.Layer<
               Effect.map(({ state }) => state.rules),
               Effect.mapError((cause) => queryRunnerError(cause, "listPermissionRules")),
             ),
+            getContextUsage:
+              typeof queryRuntime.getContextUsage === "function"
+                ? Effect.tryPromise({
+                    try: () => queryRuntime.getContextUsage(),
+                    catch: (cause) => queryRunnerError(cause, "getContextUsage"),
+                  }).pipe(
+                    Effect.timeoutOption("1500 millis"),
+                    Effect.map((option) => (Option.isSome(option) ? option.value : null)),
+                  )
+                : Effect.succeed(null),
             interrupt: Effect.tryPromise({
               try: () => queryRuntime.interrupt(),
               catch: (cause) => queryRunnerError(cause, "interrupt"),
@@ -6299,6 +6375,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           context: ActiveClaudeTurnContext,
           usage: ClaudeMessageUsage | number,
           requestStarted = false,
+          contextBreakdown?: ContextUsageBreakdown,
         ) {
           const now = yield* DateTime.now;
           // Only message_start marks the request start; an assistant snapshot
@@ -6311,6 +6388,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   usedTokens: usage,
                   maxTokens,
                   ...claudeAutoCompactThreshold(context.autoCompactWindow, maxTokens),
+                  ...(contextBreakdown === undefined ? {} : { contextBreakdown }),
                   updatedAt: DateTime.formatIso(now),
                 }
               : claudeProviderTurnTokenUsage(
@@ -6319,6 +6397,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   DateTime.formatIso(now),
                   context.autoCompactWindow,
                   context.streamUsage?.requestedAt,
+                  contextBreakdown,
                 );
           if (typeof usage !== "number") {
             if (claudeMessageInputTokens(usage) <= 0) return;
@@ -11710,12 +11789,30 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
           if (message.type === "result") {
             const contextUsage = context.streamUsage?.usage ?? context.compactionTokens;
-            if (resultsReportingNewContextWindow.has(message) && contextUsage !== undefined) {
-              yield* emitContextUsage(context, contextUsage);
-            }
             const completedAt = yield* DateTime.now;
             const interrupted = (yield* Ref.get(interruptedTurns)).has(context.providerTurnId);
             const wasSteered = (yield* Ref.get(steeredTurns)).has(context.providerTurnId);
+            if (
+              contextUsage !== undefined &&
+              !(wasSteered && isClaudeActiveSteeringAbortResult(message))
+            ) {
+              const contextBreakdown =
+                !interrupted &&
+                message.subtype === "success" &&
+                liveQuery.query.getContextUsage !== undefined
+                  ? extractClaudeContextBreakdown(
+                      yield* liveQuery.query.getContextUsage.pipe(Effect.orElseSucceed(() => null)),
+                    )
+                  : undefined;
+              if (resultsReportingNewContextWindow.has(message) || contextBreakdown !== undefined) {
+                yield* emitContextUsage(context, contextUsage, false, contextBreakdown);
+              }
+            } else if (
+              resultsReportingNewContextWindow.has(message) &&
+              contextUsage !== undefined
+            ) {
+              yield* emitContextUsage(context, contextUsage);
+            }
             if (!interrupted && wasSteered && isClaudeActiveSteeringAbortResult(message)) {
               const cutOffReply = context.assistant.lastReply;
               context.assistant.lastReply = null;

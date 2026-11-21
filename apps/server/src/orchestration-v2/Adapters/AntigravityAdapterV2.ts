@@ -39,6 +39,8 @@ import {
   antigravitySubagentOutput,
   classifyAntigravitySubagentToolCall,
   extractAntigravityUserInputQuestion,
+  isAntigravityBackgroundCommandTool,
+  isAntigravityPersistentBackgroundTool,
   makeAntigravityReadRepair,
   makeAntigravityUserInputResponse,
   normalizeAntigravityToolCall,
@@ -272,6 +274,15 @@ export function makeAntigravityAcpAdapterFlavor(
     },
     normalizeToolCall: normalizeAntigravityToolCall,
     extractSubagentUpdate: extractAntigravitySubagentUpdate,
+    isBackgroundCommandTool: isAntigravityBackgroundCommandTool,
+    isPersistentBackgroundTool: isAntigravityPersistentBackgroundTool,
+    detachOpenCommandsOnTurnCompletion: true,
+    enablePostSettleContinuation: true,
+    deferFinalizeForBackgroundWork: true,
+    allowWakeWithRunningBackgroundTasks: true,
+    // Antigravity out-of-turn wakes stream via sendOutOfTurnStepUpdates; keep the continuation
+    // turn alive across Gemini's post-tool TTFT before assistant text starts streaming.
+    postSettleToolFollowupDebounce: "20 seconds",
     supportsImagePrompts: true,
     // ACP 1.3.0 treats /compact as ordinary model input.
     supportsCompaction: false,

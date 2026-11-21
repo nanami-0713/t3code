@@ -402,7 +402,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         merge(resolved ?? key, {
           key,
           driver: account.driver,
-          displayName: account.email ? null : hubAccountName(account),
+          displayName: account.displayName ?? (account.email ? null : hubAccountName(account)),
           email: account.email,
           plan: account.plan,
           accentColor: undefined,
@@ -1003,8 +1003,8 @@ export function collectProviderUsageLimits(
       accounts.push({
         id: `${source.id}:${account.id}`,
         driver: account.driver,
-        label: `${source.label} · ${hubAccountName(account)}`,
-        sourceLabel: "CLI Proxy",
+        label: `${source.label} · ${account.displayName ?? hubAccountName(account)}`,
+        sourceLabel: source.kind === "magpie" ? "Magpie" : "CLI Proxy",
         ...(account.usageLimits.resetCredits?.nextCreditId
           ? {
               resetCreditInput: {

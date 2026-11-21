@@ -27,6 +27,26 @@ export function isToolLifecycleItemType(value: string): value is ToolLifecycleIt
   return TOOL_LIFECYCLE_ITEM_TYPES.includes(value as ToolLifecycleItemType);
 }
 
+export const ContextUsageCategoryKind = Schema.Literals(["used", "free", "buffer", "deferred"]);
+export type ContextUsageCategoryKind = typeof ContextUsageCategoryKind.Type;
+
+export const ContextUsageCategory = Schema.Struct({
+  id: Schema.optional(TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(64))),
+  name: TrimmedNonEmptyStringSchema.check(Schema.isMaxLength(128)),
+  tokens: NonNegativeInt,
+  kind: ContextUsageCategoryKind,
+});
+export type ContextUsageCategory = typeof ContextUsageCategory.Type;
+
+export const ContextUsageBreakdown = Schema.Struct({
+  categories: Schema.Array(ContextUsageCategory),
+  mcpToolCount: Schema.optional(NonNegativeInt),
+  memoryFileCount: Schema.optional(NonNegativeInt),
+  customAgentCount: Schema.optional(NonNegativeInt),
+  skillCount: Schema.optional(NonNegativeInt),
+});
+export type ContextUsageBreakdown = typeof ContextUsageBreakdown.Type;
+
 export const ThreadTokenUsageSnapshot = Schema.Struct({
   usedTokens: NonNegativeInt,
   totalProcessedTokens: Schema.optional(NonNegativeInt),
@@ -44,6 +64,7 @@ export const ThreadTokenUsageSnapshot = Schema.Struct({
   durationMs: Schema.optional(NonNegativeInt),
   compactsAutomatically: Schema.optional(Schema.Boolean),
   autoCompactThreshold: Schema.optional(PositiveInt),
+  contextBreakdown: Schema.optional(ContextUsageBreakdown),
   cost: Schema.optional(
     Schema.Struct({
       amount: Schema.Number.check(Schema.isFinite()),

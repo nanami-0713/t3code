@@ -39,6 +39,7 @@ import * as IpcChannels from "../ipc/channels.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopSshEnvironment from "../ssh/DesktopSshEnvironment.ts";
 import * as DesktopUpdatePolicy from "./DesktopUpdatePolicy.ts";
+import { LOCAL_DIR_UPDATE_PROVIDER, LOCAL_MAC_UPDATE_MANIFEST_FILE } from "./LocalMacUpdater.ts";
 import {
   normalizeDesktopUpdateReleaseNotes,
   releaseNotesOfOfferedVersion,
@@ -63,7 +64,21 @@ const CHANNEL_CHANGE_RETRY_DELAY = Duration.seconds(1);
 const CHANNEL_CHANGE_RETRIES = 30;
 const AUTO_UPDATE_STARTUP_DELAY = "15 seconds";
 const AUTO_UPDATE_POLL_INTERVAL = "4 hours";
+const LOCAL_FEED_POLL_INTERVAL = "15 seconds";
 const UPDATE_CHECK_WAIT = Duration.seconds(90);
+
+function expandLeadingHomeDir(
+  rawPath: string,
+  homeDirectory: string,
+  joinPath: (...segments: Array<string>) => string,
+): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return homeDirectory;
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return joinPath(homeDirectory, trimmed.slice(2));
+  }
+  return trimmed;
+}
 
 type UpdateAction = "check" | "download" | "install" | "install-recovery" | "channel";
 
@@ -1272,6 +1287,21 @@ export const make = Effect.gen(function* () {
         });
       }
 
+      const localFeedDir =
+        !mockUpdates &&
+        policy.feedUrl === undefined &&
+        environment.platform === "darwin" &&
+        Option.isSome(appUpdateYmlConfig) &&
+        appUpdateYmlConfig.value.provider === LOCAL_DIR_UPDATE_PROVIDER &&
+        typeof appUpdateYmlConfig.value.dir === "string" &&
+        appUpdateYmlConfig.value.dir.trim().length > 0
+          ? expandLeadingHomeDir(
+              appUpdateYmlConfig.value.dir,
+              environment.homeDirectory,
+              environment.path.join,
+            )
+          : undefined;
+
       if (mockUpdates) {
         yield* electronUpdater.setFeedURL({
           provider: "generic",
@@ -1283,6 +1313,11 @@ export const make = Effect.gen(function* () {
           provider: "generic",
           url: policy.feedUrl,
         } as ElectronUpdater.ElectronUpdaterFeedUrl);
+      } else if (localFeedDir !== undefined) {
+        yield* electronUpdater.setFeedURL({
+          provider: LOCAL_DIR_UPDATE_PROVIDER,
+          dir: localFeedDir,
+        });
       }
 
       const settings = yield* desktopSettings.get;
@@ -1337,6 +1372,44 @@ export const make = Effect.gen(function* () {
       });
 
       yield* startUpdatePollers;
+
+      if (localFeedDir !== undefined) {
+        const manifestPath = environment.path.join(localFeedDir, LOCAL_MAC_UPDATE_MANIFEST_FILE);
+        const readManifestStamp = Effect.suspend(() => fileSystem.stat(manifestPath)).pipe(
+          Effect.map((info) => {
+            const mtimeMs = Option.match(info.mtime, {
+              onNone: () => 0,
+              onSome: (date) => date.getTime(),
+            });
+            return Option.some(`${String(info.size)}:${String(mtimeMs)}`);
+          }),
+          Effect.orElseSucceed(() => Option.none<string>()),
+        );
+        const lastManifestStampRef = yield* Ref.make(yield* readManifestStamp);
+        yield* Effect.sleep(LOCAL_FEED_POLL_INTERVAL).pipe(
+          Effect.andThen(
+            Effect.gen(function* () {
+              const nextStamp = yield* readManifestStamp;
+              const previousStamp = yield* Ref.getAndSet(lastManifestStampRef, nextStamp);
+              if (
+                Option.isSome(nextStamp) &&
+                (!Option.isSome(previousStamp) || previousStamp.value !== nextStamp.value)
+              ) {
+                yield* checkForUpdates("local-feed");
+              }
+            }),
+          ),
+          Effect.forever,
+          Effect.catchCause((cause) =>
+            Cause.hasInterruptsOnly(cause)
+              ? Effect.void
+              : logUpdaterWarning("local update feed watcher failed", {
+                  cause: describeUpdateErrorCause(cause),
+                }),
+          ),
+          Effect.forkScoped,
+        );
+      }
     }).pipe(Effect.withSpan("desktop.updates.configure")),
     setChannel: Effect.fn("desktop.updates.setChannel")(function* (
       nextChannel: DesktopUpdateChannel,

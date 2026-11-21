@@ -6,8 +6,8 @@ import {
   type ProviderDriverKind,
   type ServerSettings,
   UsageLimitSourceConfig,
+  UsageLimitSourceId,
   settingsSecretLiteral,
-  type UsageLimitSourceId,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
@@ -29,6 +29,43 @@ import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
 import * as Settings from "../serverSettings.ts";
 import { windowLimitsModel } from "../provider/claudeUsageLimits.ts";
 import { makeCliproxyApi } from "./cliproxyApi.ts";
+import { makeMagpieApi } from "./magpieApi.ts";
+
+const DEFAULT_LOCAL_MAGPIE_ORIGIN = "http://127.0.0.1:3425";
+
+function isLoopbackUrl(url: URL | null): boolean {
+  if (!url || !/^https?:$/.test(url.protocol)) return false;
+  const host = url.hostname.toLowerCase();
+  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+}
+
+function collectLocalMagpieCandidateOrigins(
+  settings: ServerSettings | null,
+  explicitOrigins: ReadonlySet<string>,
+): ReadonlyArray<string> {
+  const candidates = new Set<string>();
+  for (const instance of Object.values(settings?.providerInstances ?? {})) {
+    const config = instance?.config;
+    if (!config || typeof config !== "object") continue;
+    const record = config as Record<string, unknown>;
+    const env =
+      record.env && typeof record.env === "object" ? (record.env as Record<string, unknown>) : null;
+    for (const raw of [
+      record.baseUrl,
+      record.endpoint,
+      env?.ANTHROPIC_BASE_URL,
+      env?.OPENAI_BASE_URL,
+    ]) {
+      if (typeof raw !== "string") continue;
+      const parsed = URL.parse(raw.trim());
+      if (parsed && isLoopbackUrl(parsed)) {
+        candidates.add(parsed.origin);
+      }
+    }
+  }
+  candidates.add(DEFAULT_LOCAL_MAGPIE_ORIGIN);
+  return [...candidates].filter((origin) => !explicitOrigins.has(origin));
+}
 
 export class UsageLimitSources extends Context.Service<
   UsageLimitSources,
@@ -36,6 +73,7 @@ export class UsageLimitSources extends Context.Service<
     readonly current: Effect.Effect<ReadonlyArray<UsageLimitSourceSnapshot>>;
     readonly streamChanges: Stream.Stream<ReadonlyArray<UsageLimitSourceSnapshot>>;
     readonly refresh: Effect.Effect<void>;
+    readonly forceRefresh: Effect.Effect<void>;
     readonly consumeResetCredit: (
       input: UsageLimitSourceConsumeResetCreditInput,
     ) => Effect.Effect<ProviderConsumeResetCreditResult, UsageLimitSourceError>;
@@ -58,9 +96,11 @@ function missingManagementKey(config: UsageLimitSourceConfig): string {
     : "Could not read the management key from its secret provider.";
 }
 
-/** @public */
-export const make = Effect.gen(function* () {
+const makeWithOptions = Effect.fn("UsageLimitSources.make")(function* (options: {
+  readonly autoDiscoverLocalMagpie: boolean;
+}) {
   const api = yield* makeCliproxyApi;
+  const magpieApi = yield* makeMagpieApi;
   const settingsService = yield* Settings.ServerSettingsService;
   const secrets = yield* SecretResolver.SecretResolver;
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
@@ -79,6 +119,7 @@ export const make = Effect.gen(function* () {
   const readSource = Effect.fn("UsageLimitSources.readSource")(function* (
     id: UsageLimitSourceId,
     config: UsageLimitSourceConfig,
+    forceRefresh = false,
   ) {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     const url = URL.parse(config.url);
@@ -95,6 +136,22 @@ export const make = Effect.gen(function* () {
       checkedAt,
     } as const;
     const managementKey = yield* readManagementKey(config);
+    if (config.kind === "magpie") {
+      if (managementKey.length === 0 && !isLoopbackUrl(url)) {
+        return { ...base, accounts: [], error: missingManagementKey(config) };
+      }
+      const accounts = yield* magpieApi
+        .readAccounts({ url: config.url, managementKey, forceRefresh })
+        .pipe(Effect.result);
+      if (accounts._tag === "Failure") {
+        yield* Effect.logDebug("magpie usage limit source read failed", {
+          id,
+          cause: accounts.failure,
+        });
+        return { ...base, accounts: [], error: accounts.failure.detail };
+      }
+      return { ...base, accounts: accounts.success };
+    }
     if (managementKey.length === 0) {
       return { ...base, accounts: [], error: missingManagementKey(config) };
     }
@@ -119,20 +176,67 @@ export const make = Effect.gen(function* () {
 
   // Serialize refreshes so slow old-settings reads cannot resurrect removed sources after newer refreshes.
   const refreshLock = yield* Semaphore.make(1);
-  const refresh = Effect.gen(function* () {
-    const settings = yield* settingsService.getSettings.pipe(
-      Effect.orElseSucceed((): ServerSettings | null => null),
-    );
-    const entries = Object.entries(settings?.usageLimitSources ?? {}).filter(
-      ([, config]) => config.enabled,
-    );
-    const snapshots = yield* Effect.forEach(
-      entries,
-      ([id, config]) => readSource(id as UsageLimitSourceId, config),
-      { concurrency: 4 },
-    );
-    yield* publish(snapshots);
-  }).pipe(refreshLock.withPermits(1), Effect.ignoreCause({ log: true }));
+  const runRefresh = Effect.fn("UsageLimitSources.runRefresh")(
+    function* (forceRefresh: boolean) {
+      const settings = yield* settingsService.getSettings.pipe(
+        Effect.orElseSucceed((): ServerSettings | null => null),
+      );
+      const entries = Object.entries(settings?.usageLimitSources ?? {}).filter(
+        ([, config]) => config.enabled,
+      );
+      const explicitSnapshots = yield* Effect.forEach(
+        entries,
+        ([id, config]) => readSource(id as UsageLimitSourceId, config, forceRefresh),
+        { concurrency: 4 },
+      );
+
+      let discoveredSnapshots: UsageLimitSourceSnapshot[] = [];
+      if (options.autoDiscoverLocalMagpie) {
+        const explicitOrigins = new Set(
+          explicitSnapshots.flatMap((snapshot) => (snapshot.origin ? [snapshot.origin] : [])),
+        );
+        const candidates = collectLocalMagpieCandidateOrigins(settings, explicitOrigins);
+        const probed = yield* Effect.forEach(
+          candidates,
+          (origin, index) =>
+            Effect.gen(function* () {
+              const checkedAt = DateTime.formatIso(yield* DateTime.now);
+              const accounts = yield* magpieApi
+                .readAccounts({
+                  url: origin,
+                  managementKey: "",
+                  timeoutMs: forceRefresh ? 12_000 : 2_000,
+                  forceRefresh,
+                })
+                .pipe(Effect.result);
+              if (accounts._tag === "Failure" || accounts.success.length === 0) {
+                return null;
+              }
+              const snapshot: UsageLimitSourceSnapshot = {
+                id: UsageLimitSourceId.make(
+                  index === 0 ? "magpie-local" : `magpie-local-${index + 1}`,
+                ),
+                kind: "magpie",
+                label: "Magpie",
+                origin,
+                endpoint: origin,
+                checkedAt,
+                accounts: accounts.success,
+              };
+              return snapshot;
+            }),
+          { concurrency: 2 },
+        );
+        discoveredSnapshots = probed.filter((snapshot) => snapshot !== null);
+      }
+
+      yield* publish([...explicitSnapshots, ...discoveredSnapshots]);
+    },
+    refreshLock.withPermits(1),
+    Effect.ignoreCause({ log: true }),
+  );
+  const refresh = runRefresh(false);
+  const forceRefresh = runRefresh(true);
 
   // Shares the refresh lock so a stale in-flight read cannot overwrite a redemption.
   const consumeResetCredit = Effect.fn("UsageLimitSources.consumeResetCredit")(function* (
@@ -145,6 +249,11 @@ export const make = Effect.gen(function* () {
     if (!config?.enabled) {
       return yield* new UsageLimitSourceError({
         detail: "The usage limit source is missing or disabled.",
+      });
+    }
+    if (config.kind !== "cliproxy") {
+      return yield* new UsageLimitSourceError({
+        detail: "Reset credit redemption is not supported for this usage limit source.",
       });
     }
     const managementKey = yield* readManagementKey(config);
@@ -195,6 +304,7 @@ export const make = Effect.gen(function* () {
     current: Ref.get(stateRef),
     consumeResetCredit,
     refresh,
+    forceRefresh,
     get streamChanges() {
       return Stream.unwrap(
         Effect.gen(function* () {
@@ -209,9 +319,13 @@ export const make = Effect.gen(function* () {
   } satisfies UsageLimitSources["Service"];
 });
 
-export const layer = Layer.effect(UsageLimitSources, make).pipe(
-  Layer.provide(SecretResolverLayer.layer),
-);
+/** @public */
+export const make = makeWithOptions({ autoDiscoverLocalMagpie: false });
+
+export const layer = Layer.effect(
+  UsageLimitSources,
+  makeWithOptions({ autoDiscoverLocalMagpie: true }),
+).pipe(Layer.provide(SecretResolverLayer.layer));
 
 /** A hub answers with a usage limit only when every account it routes the driver to is spent. */
 export function hubPoolResetAt(

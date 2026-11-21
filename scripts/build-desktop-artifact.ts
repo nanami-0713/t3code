@@ -189,6 +189,8 @@ interface BuildCliInput {
   readonly mockUpdates: Option.Option<boolean>;
   readonly mockUpdateServerPort: Option.Option<number>;
   readonly wslRuntime: Option.Option<string>;
+  readonly localUpdateDir?: Option.Option<string>;
+  readonly productName?: Option.Option<string>;
 }
 
 function detectHostBuildPlatform(hostPlatform: string): typeof BuildPlatform.Type | undefined {
@@ -960,6 +962,8 @@ interface ResolvedBuildOptions {
   readonly mockUpdates: boolean;
   readonly mockUpdateServerPort: number | undefined;
   readonly wslRuntime: string | undefined;
+  readonly localUpdateDir?: string | undefined;
+  readonly productName?: string | undefined;
 }
 
 interface StagePackageJson {
@@ -1654,6 +1658,8 @@ const BuildEnvConfig = Config.all({
   mockUpdates: Config.Boolean("T3CODE_DESKTOP_MOCK_UPDATES").pipe(Config.withDefault(false)),
   mockUpdateServerPort: Config.String("T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(Config.option),
   wslRuntime: Config.String("T3CODE_DESKTOP_WSL_RUNTIME").pipe(Config.option),
+  localUpdateDir: Config.String("T3CODE_DESKTOP_LOCAL_UPDATE_DIR").pipe(Config.option),
+  productName: Config.String("T3CODE_DESKTOP_PRODUCT_NAME").pipe(Config.option),
 });
 
 const MockUpdateServerPortSchema = Schema.NumberFromString.check(
@@ -1746,6 +1752,14 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
 
   const wslRuntime =
     Option.getOrUndefined(input.wslRuntime) ?? Option.getOrUndefined(env.wslRuntime);
+  const rawLocalUpdateDir =
+    Option.getOrUndefined(input.localUpdateDir ?? Option.none()) ??
+    Option.getOrUndefined(env.localUpdateDir);
+  const localUpdateDir = rawLocalUpdateDir?.trim() ? rawLocalUpdateDir.trim() : undefined;
+  const rawProductName =
+    Option.getOrUndefined(input.productName ?? Option.none()) ??
+    Option.getOrUndefined(env.productName);
+  const productName = rawProductName?.trim() ? rawProductName.trim() : undefined;
 
   return {
     platform,
@@ -1760,6 +1774,8 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
     mockUpdates,
     mockUpdateServerPort,
     wslRuntime,
+    ...(localUpdateDir !== undefined ? { localUpdateDir } : {}),
+    ...(productName !== undefined ? { productName } : {}),
   } satisfies ResolvedBuildOptions;
 });
 
@@ -2786,11 +2802,21 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     | undefined,
   wslRuntimeBundled = false,
   arch?: typeof BuildArch.Type,
+  localUpdateDir?: string,
+  productNameOverride?: string,
 ) {
+  const resolvedProductName = productNameOverride ?? resolveDesktopProductName(version);
+  const extraResources: Array<Record<string, unknown>> = [
+    ...DESKTOP_EXTRA_RESOURCES,
+    ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
+    ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
+    ...(platform === "win" ? WINDOWS_SERVER_EXTRA_RESOURCES : []),
+    ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
+  ];
   const buildConfig: Record<string, unknown> = {
     afterPack: (yield* Path.Path).join(yield* RepoRoot, "scripts/prepare-server-compile-cache.cjs"),
     appId: DESKTOP_APP_ID,
-    productName: resolveDesktopProductName(version),
+    productName: resolvedProductName,
     artifactName: "T3-Code-${version}-${arch}.${ext}",
     electronLanguages: [...DESKTOP_ELECTRON_LANGUAGES],
     files: [
@@ -2808,13 +2834,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     ...(platform === "win"
       ? { asar: { smartUnpack: false }, asarUnpack: [WINDOWS_NATIVE_ASAR_UNPACK_GLOB] }
       : { asarUnpack: ["**/node_modules/@transcribe-cpp/**/*.{dylib,so,so.*}"] }),
-    extraResources: [
-      ...DESKTOP_EXTRA_RESOURCES,
-      ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
-      ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
-      ...(platform === "win" ? WINDOWS_SERVER_EXTRA_RESOURCES : []),
-      ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
-    ],
+    extraResources,
   };
   const updateChannel = resolveDesktopUpdateChannel(version);
   // Missing publish config infers a GitHub feed from tokens; staging has no repository, so manifest generation would crash.
@@ -2830,6 +2850,11 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
           url: resolveMockUpdateServerUrl(mockUpdateServerPort),
         },
       ];
+    } else if (platform === "mac" && localUpdateDir !== undefined) {
+      extraResources.push({
+        from: "local-app-update.yml",
+        to: "app-update.yml",
+      });
     }
   }
 
@@ -2892,7 +2917,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   if (platform === "mac" && target === "dmg") {
     buildConfig.dmg = {
       // Finder caches DMG backgrounds by volume name; give each installer its own.
-      title: `${resolveDesktopProductName(version)} ${version} Installer`,
+      title: `${resolvedProductName} ${version} Installer`,
       background: `dmg/dmg-background-${updateChannel}.png`,
       window: {
         width: 640,
@@ -3943,12 +3968,21 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         : undefined,
       bundlesWslRuntime({ platform: options.platform, runtimeArchivePath: options.wslRuntime }),
       options.arch,
+      options.localUpdateDir,
+      options.productName,
     ),
     dependencies: stageDependencies,
     devDependencies: {
       electron: electronVersion,
     },
   };
+
+  if (options.platform === "mac" && options.localUpdateDir !== undefined) {
+    yield* fs.writeFileString(
+      path.join(stageAppDir, "local-app-update.yml"),
+      `provider: local-dir\ndir: ${options.localUpdateDir}\n`,
+    );
+  }
 
   const stagePackageJsonString = yield* encodeJsonString(stagePackageJson);
   yield* fs.writeFileString(path.join(stageAppDir, "package.json"), `${stagePackageJsonString}\n`);
@@ -4247,6 +4281,18 @@ const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
   wslRuntime: Flag.String("wsl-runtime").pipe(
     Flag.withDescription(
       "Path to the Linux CLI release archive (t3-<version>-linux-x64.tar.gz) to embed as the WSL runtime of a Windows build (env: T3CODE_DESKTOP_WSL_RUNTIME).",
+    ),
+    Flag.optional,
+  ),
+  localUpdateDir: Flag.String("local-update-dir").pipe(
+    Flag.withDescription(
+      "Local macOS update feed directory baked into app-update.yml (env: T3CODE_DESKTOP_LOCAL_UPDATE_DIR).",
+    ),
+    Flag.optional,
+  ),
+  productName: Flag.String("product-name").pipe(
+    Flag.withDescription(
+      "Override the packaged desktop app productName (env: T3CODE_DESKTOP_PRODUCT_NAME).",
     ),
     Flag.optional,
   ),

@@ -314,6 +314,8 @@ import {
 } from "./chat/PanelLayoutControls";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { ThreadDetailsPanel } from "./chat/ThreadDetailsPanel";
+import { ComposerTelemetryStrip, hasComposerTelemetryContent } from "./chat/ComposerTelemetryStrip";
+import { countThreadToolCalls, deriveTurnTelemetryIndex } from "./chat/turnTelemetry";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import {
   resolveEffectiveEnvMode,
@@ -1427,6 +1429,23 @@ export default function ChatView(props: ChatViewProps) {
           activeThread?.latestRun?.runId ?? "",
           activePendingApproval?.requestId ?? activePendingUserInput?.requestId ?? "",
         ].join(":");
+  const refreshProvidersForQuota = useAtomCommand(serverEnvironment.refreshProviders, {
+    reportFailure: false,
+  });
+  const [isRefreshingQuota, setIsRefreshingQuota] = useState(false);
+  const refreshingQuotaRef = useRef(false);
+  const onRefreshQuotaStable = useStableCallback(() => {
+    if (refreshingQuotaRef.current) return;
+    refreshingQuotaRef.current = true;
+    setIsRefreshingQuota(true);
+    void refreshProvidersForQuota({ environmentId, input: { fresh: true } })
+      .catch(() => undefined)
+      .finally(() => {
+        refreshingQuotaRef.current = false;
+        setIsRefreshingQuota(false);
+      });
+  });
+
   const {
     banner: usageLimitsBanner,
     offered: usageLimitsOffered,
@@ -1510,6 +1529,9 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadLiveTokenUsage,
     activeProviderThread,
   );
+  const turnTelemetryIndex = settings.chatTelemetryEnabled
+    ? deriveTurnTelemetryIndex(serverProjection)
+    : null;
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(serverProjection);
   const activeWorkStartedAt =
     deriveActiveWorkStartedAt(activeActivityRun, activeRuntime, localDispatchStartedAt) ??
@@ -1799,6 +1821,28 @@ export default function ChatView(props: ChatViewProps) {
       isGitRepo,
       showEnvironmentIndicator: showComposerEnvironmentIndicator,
     });
+  const usageLimitSources = serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES;
+  const activeTelemetryModel =
+    composerSelectedModelSelection?.model ??
+    activeThread?.modelSelection.model ??
+    reportedModelSelection?.model ??
+    null;
+  const telemetryTurnCount = serverProjection?.runs.length ?? 0;
+  const telemetryToolCallCount = countThreadToolCalls(serverProjection);
+  const hasComposerTelemetryStrip =
+    !embedded &&
+    settings.chatTelemetryEnabled &&
+    hasComposerTelemetryContent({
+      contextWindow: activeContextWindow,
+      providerInstanceId: activeProviderInstanceId,
+      providers: providerStatuses,
+      sources: usageLimitSources,
+      activeModel: activeTelemetryModel,
+      isWorking,
+      liveTurn: turnTelemetryIndex?.latest ?? null,
+    });
+  const showStandaloneTelemetryStrip =
+    hasComposerTelemetryStrip && !showComposerContextStrip && !isDraftHeroState;
   const terminalShortcutLabelOptions = {
     context: {
       terminalFocus: true,
@@ -3481,6 +3525,7 @@ export default function ChatView(props: ChatViewProps) {
                   footer={timelineFooter}
                   listRef={legendListRef}
                   runs={serverProjection?.runs ?? []}
+                  turnTelemetry={turnTelemetryIndex}
                   latestRun={activeActivityRun}
                   announcedRun={announcedRun(activeActivityRun, serverProjection?.runs ?? [])}
                   detailBehindShell={isDetailBehindShell(
@@ -3596,7 +3641,9 @@ export default function ChatView(props: ChatViewProps) {
                   >
                     <ChildThreadApprovals threadRef={activeThreadRef} />
                     <div className="relative">
-                      <ComposerSurface.Shell contextRow={showComposerContextStrip}>
+                      <ComposerSurface.Shell
+                        contextRow={showComposerContextStrip || showStandaloneTelemetryStrip}
+                      >
                         <ComposerSurface.Host
                           inert={queuedRunEdit.isSaving}
                           aria-busy={queuedRunEdit.isSaving}
@@ -3831,19 +3878,116 @@ export default function ChatView(props: ChatViewProps) {
                                   }
                                   availableEnvironments={logicalProjectEnvironments}
                                   {...(isServerThread
-                                    ? {}
+                                    ? hasComposerTelemetryStrip
+                                      ? {
+                                          trailing: (
+                                            <ComposerTelemetryStrip
+                                              inline
+                                              contextWindow={activeContextWindow}
+                                              providerInstanceId={activeProviderInstanceId}
+                                              activeModel={activeTelemetryModel}
+                                              providers={providerStatuses}
+                                              sources={usageLimitSources}
+                                              isWorking={isWorking}
+                                              liveTurn={turnTelemetryIndex?.latest ?? null}
+                                              latestCacheTurn={
+                                                turnTelemetryIndex?.latestWithCache ?? null
+                                              }
+                                              sessionCacheHitPercent={
+                                                turnTelemetryIndex?.sessionCacheHitPercent ?? null
+                                              }
+                                              sessionCacheTurnCount={
+                                                turnTelemetryIndex?.sessionCacheTurnCount ?? 0
+                                              }
+                                              turnCount={telemetryTurnCount}
+                                              toolCallCount={telemetryToolCallCount}
+                                              skillCount={timelineSkills.length}
+                                              onCompactContext={onComposerCompactContextStable}
+                                              compactDisabled={compactDisabled}
+                                              onOpenUsageLimits={
+                                                usageLimitsOffered ? openUsageLimits : undefined
+                                              }
+                                              onRefreshQuota={onRefreshQuotaStable}
+                                              isRefreshingQuota={isRefreshingQuota}
+                                            />
+                                          ),
+                                        }
+                                      : {}
                                     : {
                                         trailing: (
-                                          <ComposerContextPermissions
-                                            environmentId={environmentId}
-                                            runtimeMode={runtimeMode}
-                                            supportedRuntimeModes={
-                                              activeProviderStatus?.supportedRuntimeModes
-                                            }
-                                            onRuntimeModeChange={handleRuntimeModeChangeStable}
-                                          />
+                                          <div className="flex shrink-0 items-center gap-1.5">
+                                            {hasComposerTelemetryStrip ? (
+                                              <ComposerTelemetryStrip
+                                                inline
+                                                contextWindow={activeContextWindow}
+                                                providerInstanceId={activeProviderInstanceId}
+                                                activeModel={activeTelemetryModel}
+                                                providers={providerStatuses}
+                                                sources={usageLimitSources}
+                                                isWorking={isWorking}
+                                                liveTurn={turnTelemetryIndex?.latest ?? null}
+                                                latestCacheTurn={
+                                                  turnTelemetryIndex?.latestWithCache ?? null
+                                                }
+                                                sessionCacheHitPercent={
+                                                  turnTelemetryIndex?.sessionCacheHitPercent ?? null
+                                                }
+                                                sessionCacheTurnCount={
+                                                  turnTelemetryIndex?.sessionCacheTurnCount ?? 0
+                                                }
+                                                turnCount={telemetryTurnCount}
+                                                toolCallCount={telemetryToolCallCount}
+                                                skillCount={timelineSkills.length}
+                                                onCompactContext={onComposerCompactContextStable}
+                                                compactDisabled={compactDisabled}
+                                                onOpenUsageLimits={
+                                                  usageLimitsOffered ? openUsageLimits : undefined
+                                                }
+                                                onRefreshQuota={onRefreshQuotaStable}
+                                                isRefreshingQuota={isRefreshingQuota}
+                                              />
+                                            ) : null}
+                                            <ComposerContextPermissions
+                                              environmentId={environmentId}
+                                              runtimeMode={runtimeMode}
+                                              supportedRuntimeModes={
+                                                activeProviderStatus?.supportedRuntimeModes
+                                              }
+                                              onRuntimeModeChange={handleRuntimeModeChangeStable}
+                                            />
+                                          </div>
                                         ),
                                       })}
+                                />
+                              </div>
+                            )}
+                            {showStandaloneTelemetryStrip && (
+                              <div className="pointer-events-auto">
+                                <ComposerTelemetryStrip
+                                  contextWindow={activeContextWindow}
+                                  providerInstanceId={activeProviderInstanceId}
+                                  activeModel={activeTelemetryModel}
+                                  providers={providerStatuses}
+                                  sources={usageLimitSources}
+                                  isWorking={isWorking}
+                                  liveTurn={turnTelemetryIndex?.latest ?? null}
+                                  latestCacheTurn={turnTelemetryIndex?.latestWithCache ?? null}
+                                  sessionCacheHitPercent={
+                                    turnTelemetryIndex?.sessionCacheHitPercent ?? null
+                                  }
+                                  sessionCacheTurnCount={
+                                    turnTelemetryIndex?.sessionCacheTurnCount ?? 0
+                                  }
+                                  turnCount={telemetryTurnCount}
+                                  toolCallCount={telemetryToolCallCount}
+                                  skillCount={timelineSkills.length}
+                                  onCompactContext={onComposerCompactContextStable}
+                                  compactDisabled={compactDisabled}
+                                  onOpenUsageLimits={
+                                    usageLimitsOffered ? openUsageLimits : undefined
+                                  }
+                                  onRefreshQuota={onRefreshQuotaStable}
+                                  isRefreshingQuota={isRefreshingQuota}
                                 />
                               </div>
                             )}
@@ -3954,9 +4098,21 @@ export default function ChatView(props: ChatViewProps) {
                   onDeleteProjectScript={deleteProjectScriptStable}
                   usage={{
                     providerInstanceId: activeProviderInstanceId,
+                    activeModel: activeTelemetryModel,
                     providers: providerStatuses,
                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
                     contextWindow: activeContextWindow,
+                    latestTurn:
+                      turnTelemetryIndex?.latestWithCache ?? turnTelemetryIndex?.latest ?? null,
+                    sessionCacheHitPercent: turnTelemetryIndex?.sessionCacheHitPercent ?? null,
+                    sessionCacheTurnCount: turnTelemetryIndex?.sessionCacheTurnCount ?? 0,
+                    turnCount: telemetryTurnCount,
+                    toolCallCount: telemetryToolCallCount,
+                    skillCount: timelineSkills.length,
+                    onCompactContext: onComposerCompactContextStable,
+                    compactDisabled,
+                    onRefreshQuota: onRefreshQuotaStable,
+                    isRefreshingQuota,
                   }}
                 />
 

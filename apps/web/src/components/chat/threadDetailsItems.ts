@@ -23,12 +23,14 @@ type ThreadDetailsItem = (typeof THREAD_DETAILS_ITEMS)[number];
 type ThreadDetailsItemSettings = Pick<
   ClientSettings,
   "threadDetailsItems" | "threadDetailsUsageEnabled"
->;
+> & {
+  readonly chatTelemetryEnabled?: boolean;
+};
 
-// People who turned on the retired Labs toggle keep Usage and Context until they change them here.
+// People who turned on the retired Labs toggle or enabled telemetry get Usage and Context by default.
 function defaultVisible(item: ThreadDetailsItem, settings: ThreadDetailsItemSettings) {
   return item.id === "usage" || item.id === "context"
-    ? settings.threadDetailsUsageEnabled
+    ? settings.threadDetailsUsageEnabled || settings.chatTelemetryEnabled === true
     : item.defaultVisible;
 }
 
@@ -53,8 +55,15 @@ export function setThreadDetailsItem(
   return visible === defaultVisible(item, settings) ? rest : { ...rest, [item.id]: visible };
 }
 
-export function isDefaultThreadDetailsVisibility(visibility: ThreadDetailsVisibility) {
-  return THREAD_DETAILS_ITEMS.every((item) => visibility[item.id] === item.defaultVisible);
+export function isDefaultThreadDetailsVisibility(
+  visibility: ThreadDetailsVisibility,
+  chatTelemetryEnabled = false,
+) {
+  return THREAD_DETAILS_ITEMS.every((item) => {
+    const expected =
+      item.id === "usage" || item.id === "context" ? chatTelemetryEnabled : item.defaultVisible;
+    return visibility[item.id] === expected;
+  });
 }
 
 /** Also clears the retired Labs flag, so Usage and Context return to off. */

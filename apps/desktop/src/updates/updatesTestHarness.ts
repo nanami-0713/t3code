@@ -1,6 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { DesktopUpdateState } from "@t3tools/contracts";
+import * as ByteSize from "effect/ByteSize";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as PlatformError from "effect/PlatformError";
@@ -37,6 +39,10 @@ export interface UpdatesHarnessOptions {
   readonly env?: Record<string, string | undefined>;
   readonly platform?: NodeJS.Platform;
   readonly packageType?: string | undefined;
+  readonly appUpdateYml?: string | undefined;
+  readonly statFile?: (
+    path: string,
+  ) => { readonly size: number; readonly mtimeMs: number } | undefined;
   readonly installRecord?: string | undefined;
   readonly policy?: DesktopUpdatePolicy.UpdatePolicy;
   readonly appVersion?: string;
@@ -255,6 +261,9 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
         ? (installRecords.get(path) ?? previousInstallRecord)
         : undefined;
       if (installRecord !== undefined) return Effect.succeed(installRecord);
+      if (path === "/missing/resources/app-update.yml" && options.appUpdateYml !== undefined) {
+        return Effect.succeed(options.appUpdateYml);
+      }
       return path === "/missing/resources/package-type" && options.packageType !== undefined
         ? Effect.succeed(options.packageType)
         : Effect.fail(
@@ -266,6 +275,37 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
             }),
           );
     },
+    stat: (path) =>
+      Effect.suspend(() => {
+        const info = options.statFile?.(path);
+        if (!info) {
+          return Effect.fail(
+            PlatformError.systemError({
+              module: "FileSystem",
+              method: "stat",
+              _tag: "NotFound",
+              pathOrDescriptor: path,
+            }),
+          );
+        }
+        const stampDate = DateTime.toDateUtc(DateTime.makeUnsafe(info.mtimeMs));
+        return Effect.succeed({
+          type: "File",
+          mtime: Option.some(stampDate),
+          atime: Option.some(stampDate),
+          birthtime: Option.some(stampDate),
+          dev: 0n,
+          ino: Option.none(),
+          mode: 0o644,
+          nlink: Option.none(),
+          uid: Option.none(),
+          gid: Option.none(),
+          rdev: Option.none(),
+          size: ByteSize.bytes(info.size),
+          blksize: Option.none(),
+          blocks: Option.none(),
+        } satisfies FileSystem.File.Info);
+      }),
     makeDirectory: () => Effect.void,
     writeFileString: (path, data) =>
       Effect.sync(() => {

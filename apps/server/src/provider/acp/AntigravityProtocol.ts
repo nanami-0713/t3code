@@ -507,3 +507,16 @@ export function antigravitySubagentOutput(toolCall: AcpToolCallState): string | 
   const output = toolCall.data.rawOutput;
   return typeof output === "string" && output.trim() ? boundText(output.trim()) : undefined;
 }
+
+/** Antigravity background commands stay `in_progress` when `session/prompt` settles. */
+export function isAntigravityBackgroundCommandTool(toolCall: AcpToolCallState): boolean {
+  return toolCall.kind === "execute";
+}
+
+/** Daemons launched with `IsDaemon: true` stay running indefinitely and should not pin idle eviction. */
+export function isAntigravityPersistentBackgroundTool(toolCall: AcpToolCallState): boolean {
+  if (!isAntigravityBackgroundCommandTool(toolCall)) return false;
+  const rawInput = toolCall.data.rawInput;
+  if (!Predicate.isObject(rawInput)) return false;
+  return rawInput.IsDaemon === true || rawInput.isDaemon === true || rawInput.is_daemon === true;
+}
