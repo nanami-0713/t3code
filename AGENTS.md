@@ -22,6 +22,40 @@
    - Packages as **`t3 (Beta).app`** with monochrome lowercase `t3` icons so it sits cleanly alongside official `T3 Code (Beta).app` in `/Applications` while sharing `~/.t3/userdata` and `~/Library/Application Support/t3code-v2`.
    - Replaces Squirrel.Mac (which rejects unsigned/ad-hoc macOS builds) with a SHA-256-verified `ditto` + atomic-swap local updater reading `~/.t3/local-updates/latest-mac.json` every 15 seconds.
 
+## Quota / Usage Bar Data Sources (With or Without Magpie)
+
+The Usage Bar UI (circular dial, 20-cell LED fuel matrix, reset-cycle horizon rail, multi-pool rows, and top-right refresh button) is **decoupled from Magpie** — it renders any `ServerProviderUsageLimits` regardless of where the numbers come from.
+
+### 1. What uses Magpie (transparent disclosure)
+- When a local **Magpie** daemon is running (auto-discovered at `http://127.0.0.1:3425`, or configured explicitly in `usageLimitSources` with `kind: "magpie"`), `apps/server/src/usage/magpieApi.ts` polls `GET /v1/magpie/quotas?kept=1` and triggers live probes via `POST /v1/magpie/quotas/refresh` when you click the top-right refresh icon.
+- A `Magpie` badge appears in the quota header whenever a card is backed by Magpie (useful for third-party/routed plans like ZCode/GLM, or faster multi-pool Antigravity snapshots).
+
+### 2. If you do NOT use Magpie — 3 clear paths
+1. **Use T3 Code's native provider probes (Zero extra setup):**
+   - Native signed-in providers (**Claude Code**, **Codex**, **Antigravity**, etc.) already populate `provider.usageLimits` natively.
+   - If Magpie is not running, the 2-second loopback probe in `apps/server/src/usage/UsageLimitSources.ts` skips silently with no errors, and `apps/web/src/components/chat/turnTelemetry.ts` falls back seamlessly to native `provider.usageLimits`. The top-right refresh button still forces a native provider refresh via `server.refreshProviders({ fresh: true })`.
+2. **Use T3's built-in `cliproxy` source:**
+   - If you use CLIProxyAPI (or a compatible proxy hub), add it under T3 Settings → Usage limit sources (`kind: "cliproxy"`). The custom Usage Bar renders `cliproxy` accounts automatically.
+3. **Plug in any custom / third-party quota source (2 ways for your coding agent):**
+   - **Zero server edits (drop-in JSON feed):** Serve `GET /v1/magpie/quotas?kept=1` (and optionally `POST /v1/magpie/quotas/refresh`) from any local script/service on `http://127.0.0.1:3425` (or a custom URL configured as `kind: "magpie"`) returning:
+     ```json
+     {
+       "data": [
+         {
+           "provider": "antigravity",
+           "name": "Antigravity",
+           "plan": "Google AI Pro",
+           "readAt": "2026-11-22T00:00:00Z",
+           "windows": [
+             { "name": "Gemini · 5 hours", "used": 18, "resetsAt": "2026-11-22T05:00:00Z", "pool": "Gemini" },
+             { "name": "Gemini · 7 days", "used": 41, "resetsAt": "2026-11-28T09:00:00Z", "pool": "Gemini" }
+           ]
+         }
+       ]
+     }
+     ```
+   - **Native server adapter:** Follow `apps/server/src/usage/magpieApi.ts` + `apps/server/src/usage/UsageLimitSources.ts` (and add a literal to `UsageLimitSourceKind` in `packages/contracts/src/providerUsageLimits.ts`) to map any external provider API into `UsageLimitSourceAccount[]`.
+
 ## Replicating `t3 (Beta).app` Locally (macOS)
 
 ### Prerequisites
