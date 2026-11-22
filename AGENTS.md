@@ -1,3 +1,113 @@
+<!-- CUSTOM FORK GUIDE: preserved above upstream AGENTS.md -->
+# Custom Fork Guide — `t3 (Beta)` (`nanami-0713/t3code`)
+
+> **For AI coding agents & developers replicating this fork:**
+> This repository is a customized fork of `pingdotgg/t3code` (based on `v0.1.10`, commit `7d32075e`).
+> All custom modifications live on branch **`feat/restrained-telemetry-ui`** (this fork's default branch).
+> Upstream `main` is kept unmodified so you can inspect the full diff with `git diff main...feat/restrained-telemetry-ui`.
+
+## What This Fork Adds
+
+1. **Restrained Telemetry & Usage Quota Bar (Composer Strip + Right Sidebar)**
+   - Circular watch-complication quota dial (`QuotaArcDial`) with rim bead anchored to the remaining-quota arc tip.
+   - 20-cell precision LED fuel matrix (`QuotaFuelInstrument`) paired with an aligned reset-cycle horizon rail so remaining quota visually races remaining window time.
+   - Multi-pool sibling quota rows (`SiblingQuotaRow`), model-granular quota resolution (including Antigravity multi-pool, Claude, Codex, ZCode/GLM), and a top-right manual **force-refresh** button (`QuotaRefreshButton`).
+   - Local **Magpie** auto-discovery (`http://127.0.0.1:3425/v1/magpie/quotas?kept=1`) + live force-refresh via `POST /v1/magpie/quotas/refresh`.
+2. **Claude Native `/context` Category Breakdown + Prompt Cache Hit Indicator**
+   - Wires Claude SDK `query.getContextUsage()` into the context breakdown popover (Messages, MCP tools, System prompt, System tools, Skills, Memory files, Autocompact buffer, Free space).
+   - Shows a restrained single-line `Prompt cache` hit rate (latest turn + session average) without cluttering the bar.
+3. **Antigravity Post-Settle Background Wakeup Fix**
+   - Fixes out-of-turn `session/request_permission` handling and enables post-settle continuation wakes when Antigravity background commands finish after turn settlement.
+4. **Certificate-Free Local macOS Auto-Updater + Non-Conflicting App Name**
+   - Packages as **`t3 (Beta).app`** with monochrome lowercase `t3` icons so it sits cleanly alongside official `T3 Code (Beta).app` in `/Applications` while sharing `~/.t3/userdata` and `~/Library/Application Support/t3code-v2`.
+   - Replaces Squirrel.Mac (which rejects unsigned/ad-hoc macOS builds) with a SHA-256-verified `ditto` + atomic-swap local updater reading `~/.t3/local-updates/latest-mac.json` every 15 seconds.
+
+## Replicating `t3 (Beta).app` Locally (macOS)
+
+### Prerequisites
+- macOS (`arm64` or `x64`)
+- [Vite+](https://viteplus.dev/) (`vp`), Node `26.13.1`, `pnpm@12.14.0`
+- Rust toolchain (`cargo` + `rustc`, for `native/resource-monitor`)
+- Xcode Command Line Tools (`clang`, `make`, `sips`, `iconutil`, `ditto`)
+
+### Step 1 — Clone & Install
+```bash
+git clone --depth 1 https://github.com/nanami-0713/t3code.git
+cd t3code
+vp install
+```
+
+### Step 2 — Optional `.env` (Only Needed for T3 Cloud Login & Mobile Remote Control)
+- **Local-only desktop usage needs NO `.env` file at all** — every custom UI feature, Magpie quota integration, Antigravity wakeup fix, and local auto-updater works out of the box.
+- Only if you also want Clerk cloud sign-in and `relay.t3.codes` mobile remote control, create `.env` at the repo root (or save it at `~/.t3/custom-build.env`, which the publish script restores automatically) with these 4 public client keys:
+  - `T3CODE_CLERK_PUBLISHABLE_KEY`
+  - `T3CODE_CLERK_JWT_TEMPLATE`
+  - `T3CODE_CLERK_CLI_OAUTH_CLIENT_ID`
+  - `T3CODE_RELAY_URL`
+
+### Step 3 — First-Time Build & Install
+```bash
+TMPDIR=/tmp node scripts/publish-local-mac-update.mjs --keep-dmg
+```
+Then open `~/.t3/local-updates/T3-Code-*-arm64.dmg` and drag **`t3 (Beta).app`** into `/Applications` (it will NOT overwrite official `T3 Code (Beta).app`).
+
+> Tip: If macOS Gatekeeper flags an unsigned local build, clear quarantine once:
+> `xattr -dr com.apple.quarantine "/Applications/t3 (Beta).app"`
+
+### Step 4 — Subsequent Updates (In-App Auto-Update)
+After editing code, run:
+```bash
+TMPDIR=/tmp vp run dist:desktop:local-update
+```
+This auto-increments the local version (`0.1.9-local.YYYYMMDD.N`), publishes the `.zip` + `latest-mac.json` to `~/.t3/local-updates/`, and cleans up temporary build output. Your running `t3 (Beta).app` detects the update within ~15 seconds (or immediately via **Check for Updates...**) and updates itself in place.
+
+## File Map (Where to Look If You Only Want One Feature)
+
+### A. Usage / Quota Bar & Telemetry UI (Start Here!)
+- **UI Components (Dial, 20-Cell LED Bar, Horizon Rail, Refresh Button, Context Popover):**
+  - `apps/web/src/components/chat/ComposerTelemetryStrip.tsx`
+    - `QuotaArcDial` (line ~481) — circular dial with arc-tip bead
+    - `QuotaFuelInstrument` (line ~548) — 20-cell LED fuel matrix + reset-cycle horizon rail
+    - `SiblingQuotaRow` (line ~642) — compact rows for other model pools
+    - `QuotaRefreshButton` (line ~714) & `ModelQuotaDetailCard` (line ~742) — full quota card header & layout
+    - `SubscriptionQuotaControl` (line ~850) & `ComposerTelemetryStrip` (line ~991) — inline composer strip & popover trigger
+    - `ContextBreakdownCard` (line ~180) — segmented context window & prompt cache card
+- **Pure State / Math / Model-Granular Quota Resolution:**
+  - `apps/web/src/components/chat/turnTelemetry.ts` (`parseModelQuotaTarget`, `selectPrimaryUsageWindows`, `resolveModelQuotaState`, `deriveQuotaWindowMetrics`, `deriveContextWindowBreakdown`, `deriveTurnTelemetryIndex`)
+  - `apps/web/src/components/chat/turnTelemetry.test.ts`
+  - `packages/shared/src/usageLimits.ts`
+- **Host Wiring (Composer Strip, Right Sidebar & Per-Turn Meta):**
+  - `apps/web/src/components/chat/ThreadDetailsUsage.tsx` & `apps/web/src/components/chat/ThreadDetailsPanel.tsx`
+  - `apps/web/src/components/chat/TurnTelemetryMeta.tsx`, `TimelineAssistantRows.tsx`, `MessagesTimeline.tsx`
+  - `apps/web/src/components/ChatView.tsx`
+  - `apps/web/src/components/settings/AppearanceSettingsPanel.tsx`, `SettingsPanels.tsx`, `ThreadDetailsItemsRow.tsx`, `settingsSearch.ts`
+- **Local Magpie Auto-Discovery & Live Force-Refresh (Optional Backend):**
+  - `apps/server/src/usage/magpieApi.ts` (+ `magpieApi.test.ts`) — reads `/v1/magpie/quotas?kept=1` and triggers `POST /v1/magpie/quotas/refresh`
+  - `apps/server/src/usage/UsageLimitSources.ts` — auto-discovers `http://127.0.0.1:3425` + exposes `forceRefresh`
+  - `apps/server/src/ws.ts` — wires `server.refreshProviders({ fresh: true })` to `usageLimitSources.forceRefresh`
+  - `apps/web/src/components/usage/UsagePage.tsx` & `packages/contracts/src/providerUsageLimits.ts`
+
+### B. Claude Native `/context` Breakdown
+- `apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts` (+ `claudeContextBreakdown.test.ts`)
+- `packages/contracts/src/providerRuntime.ts`, `packages/contracts/src/orchestrationV2.ts`, `packages/client-runtime/src/state/contextWindow.ts`
+
+### C. Antigravity Post-Settle Background Wakeup Fix
+- `packages/provider-acp/src/server/adapter.ts`
+- `apps/server/src/provider/acp/AntigravityProtocol.ts`
+- `apps/server/src/orchestration-v2/Adapters/AntigravityAdapterV2.ts` (+ `AntigravityAdapterV2.test.ts`)
+
+### D. Local macOS Auto-Updater & Packaging
+- `apps/desktop/src/updates/LocalMacUpdater.ts` (+ `LocalMacUpdater.test.ts`)
+- `apps/desktop/src/electron/ElectronUpdater.ts`
+- `apps/desktop/src/updates/DesktopUpdates.ts` (+ `DesktopUpdates.test.ts`, `updatesTestHarness.ts`)
+- `scripts/build-desktop-artifact.ts` (`--local-update-dir`, `--product-name`)
+- `scripts/publish-local-mac-update.mjs`
+
+### E. Custom Brand Icons
+- `assets/prod/black-macos-1024.png` and `assets/prod/t3-black-web-*`
+
+---
+
 # T3 Code
 
 T3 Code is a minimal GUI for coding agents. A Node WebSocket server wraps provider CLIs and agents (Codex, Claude Code, Cursor, Grok, OpenCode, Antigravity, Kiro, Pi, Muse Code, fx) and serves web, desktop, and mobile clients.
