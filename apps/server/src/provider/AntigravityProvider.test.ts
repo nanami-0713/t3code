@@ -135,6 +135,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly enabled?: boolean;
     readonly safe?: boolean;
     readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
+    readonly readAccountEmail?: Effect.Effect<string | undefined>;
   } = {},
 ) {
   const initialProbe = yield* Deferred.make<EffectAcpSchema.InitializeResponse, ProbeError>();
@@ -150,6 +151,7 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
       stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
       ...(options.auth ? { auth: options.auth } : {}),
       ...(options.probeUsage ? { probeUsage: options.probeUsage } : {}),
+      ...(options.readAccountEmail ? { readAccountEmail: options.readAccountEmail } : {}),
       probe: Ref.update(probeCalls, (count) => count + 1).pipe(
         Effect.andThen(Ref.get(probe)),
         Effect.flatten,
@@ -805,5 +807,48 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
       yield* harness.provider.onSessionStarted(started);
       expect((yield* republished)?.usageLimits).toEqual(failed);
     }),
+  );
+
+  it.effect(
+    "populates auth.email from readAccountEmail and clears it on sign-out and sign-in",
+    () =>
+      Effect.gen(function* () {
+        const emailRef = yield* Ref.make<string | undefined>("first@example.com");
+        const harness = yield* makeHarness({
+          readAccountEmail: Ref.get(emailRef),
+        });
+        yield* harness.initialize;
+        yield* harness.provider.onSessionStarted(started, "/workspace");
+        expect((yield* harness.provider.snapshot.getSnapshot).auth.email).toBe("first@example.com");
+
+        yield* Ref.set(emailRef, "second@example.com");
+        yield* harness.provider.onSignedIn;
+        yield* harness.provider.onSessionStarted(started, "/workspace");
+        expect((yield* harness.provider.snapshot.getSnapshot).auth.email).toBe(
+          "second@example.com",
+        );
+
+        yield* harness.provider.onSignedOut;
+        expect((yield* harness.provider.snapshot.getSnapshot).auth.email).toBeUndefined();
+      }),
+  );
+
+  it.effect(
+    "does not surface historical auth.email after restart before a session authenticates",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({
+          readAccountEmail: Effect.succeed("stale@example.com"),
+        });
+        yield* harness.initialize;
+        const beforeSession = yield* harness.provider.snapshot.getSnapshot;
+        expect(beforeSession.auth.status).toBe("unknown");
+        expect(beforeSession.auth.email).toBeUndefined();
+
+        yield* harness.provider.onSessionStarted(started, "/workspace");
+        const afterSession = yield* harness.provider.snapshot.getSnapshot;
+        expect(afterSession.auth.status).toBe("authenticated");
+        expect(afterSession.auth.email).toBe("stale@example.com");
+      }),
   );
 });

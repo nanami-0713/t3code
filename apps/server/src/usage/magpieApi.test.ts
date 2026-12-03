@@ -167,3 +167,65 @@ it("maps zcode, codex, and multi-pool antigravity Magpie cards while skipping te
     "gemini-weekly",
   ]);
 });
+
+it("uses stable email-based IDs for multi-account cards and maps agy-cli to antigravity", () => {
+  const accounts = magpieQuotasToSourceAccounts(
+    [
+      {
+        provider: "antigravity",
+        name: "Antigravity",
+        user: "First@Example.com",
+        plan: "Google AI Pro",
+        windows: [{ name: "Gemini · 5 hours", used: 78, pool: "Gemini" }],
+      },
+      {
+        provider: "agy-cli",
+        name: "Antigravity (local agy CLI)",
+        user: "second@example.com",
+        plan: "Google AI Pro",
+        windows: [{ name: "Gemini · 7 days", used: 4, pool: "Gemini" }],
+      },
+    ],
+    FALLBACK_AT,
+  );
+
+  expect(accounts.map((account) => account.id)).toEqual([
+    "antigravity:first@example.com",
+    "agy-cli:second@example.com",
+  ]);
+  expect(accounts[0]?.email).toBe("First@Example.com");
+  expect(accounts[1]?.driver).toBe("antigravity");
+  expect(accounts[1]?.usageLimits.windows[0]?.id).toBe("gemini-weekly");
+  expect(accounts[1]?.usageLimits.windows[0]?.providerIds).toEqual(["antigravity", "agy-cli"]);
+});
+
+it("keeps account IDs order-independent when same-email cards have distinct aliases", () => {
+  const personal = {
+    provider: "codex",
+    name: "Codex",
+    user: "dev@example.com",
+    alias: "Personal",
+    plan: "plus",
+    windows: [{ name: "5 hours", used: 90 }],
+  };
+  const team = {
+    provider: "codex",
+    name: "Codex",
+    user: "dev@example.com",
+    alias: "Team",
+    plan: "team",
+    windows: [{ name: "5 hours", used: 15 }],
+  };
+
+  const forward = magpieQuotasToSourceAccounts([personal, team], FALLBACK_AT);
+  const reversed = magpieQuotasToSourceAccounts([team, personal], FALLBACK_AT);
+
+  expect(forward.map((account) => [account.displayName, account.id])).toEqual([
+    ["Personal", "codex:dev@example.com:personal"],
+    ["Team", "codex:dev@example.com:team"],
+  ]);
+  expect(reversed.map((account) => [account.displayName, account.id])).toEqual([
+    ["Team", "codex:dev@example.com:team"],
+    ["Personal", "codex:dev@example.com:personal"],
+  ]);
+});

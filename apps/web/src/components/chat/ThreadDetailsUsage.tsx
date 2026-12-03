@@ -1,4 +1,5 @@
 import type {
+  EnvironmentId,
   ProviderInstanceId,
   ServerProvider,
   UsageLimitSourceSnapshots,
@@ -7,10 +8,16 @@ import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/contex
 
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { ContextBreakdownCard, ModelQuotaDetailCard } from "./ComposerTelemetryStrip";
+import { useQuotaAccountSelection } from "./quotaAccountPreference";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
-import { resolveModelQuotaState, type TurnTelemetrySnapshot } from "./turnTelemetry";
+import {
+  resolveModelQuotaState,
+  resolveQuotaAccountScopeKey,
+  type TurnTelemetrySnapshot,
+} from "./turnTelemetry";
 
 export interface ThreadDetailsUsageInput {
+  readonly environmentId?: EnvironmentId | null | undefined;
   readonly providerInstanceId: ProviderInstanceId | null;
   readonly activeModel?: string | null | undefined;
   readonly providers: readonly ServerProvider[];
@@ -30,6 +37,7 @@ export interface ThreadDetailsUsageInput {
 
 /** Model-granular subscription fuel instruments or API-endpoint notice for the active thread. */
 export function ThreadDetailsUsage({
+  environmentId,
   providerInstanceId,
   activeModel,
   providers,
@@ -38,6 +46,7 @@ export function ThreadDetailsUsage({
   isRefreshingQuota = false,
 }: Pick<
   ThreadDetailsUsageInput,
+  | "environmentId"
   | "providerInstanceId"
   | "activeModel"
   | "providers"
@@ -47,11 +56,19 @@ export function ThreadDetailsUsage({
 >) {
   const nowMinute = useNowMinute();
   const now = Date.parse(`${nowMinute}:00Z`);
+  const accountScopeKey = resolveQuotaAccountScopeKey({
+    environmentId,
+    providerInstanceId,
+    providers,
+    activeModel,
+  });
+  const [selectedAccountKey, setSelectedAccountKey] = useQuotaAccountSelection(accountScopeKey);
   const quota = resolveModelQuotaState({
     providerInstanceId,
     providers,
     sources,
     activeModel,
+    preferredAccountKey: selectedAccountKey,
     now,
   });
   if (quota.kind === "none") return null;
@@ -68,6 +85,7 @@ export function ThreadDetailsUsage({
           now={now}
           onRefreshQuota={onRefreshQuota}
           isRefreshingQuota={isRefreshingQuota}
+          onSelectAccount={setSelectedAccountKey}
         />
       </div>
     </ThreadDetailsSection>

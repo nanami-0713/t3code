@@ -30,8 +30,10 @@ import {
   isAntigravitySignInRequiredError,
   makeAntigravityStderrHandler,
   makeAntigravityStdoutTransform,
+  parseAntigravityAuthenticatedEmailFromLog,
   parseAntigravityAuthorizationUrl,
   prepareAntigravityProfile,
+  readAntigravityAuthenticatedEmail,
   resolveAntigravityInstanceDirectories,
 } from "./antigravityAuthSupport.ts";
 
@@ -786,6 +788,60 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         expect(Result.isFailure(result)).toBe(true);
         expect(yield* fs.exists(profileDirectory)).toBe(false);
       }
+    }),
+  );
+
+  it.effect("reads the latest authenticated Google email from antigravity-acp logs", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const logDir = path.join(root, "antigravity-acp", "log");
+      yield* fs.makeDirectory(logDir, { recursive: true });
+
+      expect(
+        parseAntigravityAuthenticatedEmailFromLog(
+          [
+            "I1203 10:00:00.000 1 server_oauth.go:221] applyAuthResult: email=old@example.com, authMethod=consumer",
+            "I1203 10:05:00.000 1 server_oauth.go:226] OAuth: authenticated successfully as latest@example.com",
+          ].join("\n"),
+        ),
+      ).toBe("latest@example.com");
+
+      yield* fs.writeFileString(
+        path.join(logDir, "acp-server-20261202_100000-100.log"),
+        "I1202 10:00:00.000 1 server_oauth.go:226] OAuth: authenticated successfully as older@example.com\n",
+      );
+      yield* fs.writeFileString(
+        path.join(logDir, "acp-server-20261203_131212-200.log"),
+        "I1203 13:12:13.173 69 server_oauth.go:221] applyAuthResult: email=active@example.com, authMethod=consumer, quotaProject=\n",
+      );
+      yield* fs.writeFileString(
+        path.join(logDir, "acp-server-20261203_140000-300.log"),
+        "I1203 14:00:00.000 1 server.go:10] startup without oauth line\n",
+      );
+
+      expect(yield* readAntigravityAuthenticatedEmail(root)).toBe("active@example.com");
+
+      // Large log (>256 KiB): an account re-auth in the middle must win over an earlier
+      // login near byte 0 even when >140 KiB of regular logs follow.
+      const largeLog =
+        "I1203 14:30:00.000 1 server_oauth.go:226] OAuth: authenticated successfully as stale-head@example.com\n" +
+        `${"a".repeat(90 * 1024)}\n` +
+        "I1203 14:45:00.000 1 server_oauth.go:226] OAuth: authenticated successfully as middle-reauth@example.com\n" +
+        `${"b".repeat(180 * 1024)}\n`;
+      yield* fs.writeFileString(path.join(logDir, "acp-server-20261203_150000-400.log"), largeLog);
+      expect(yield* readAntigravityAuthenticatedEmail(root)).toBe("middle-reauth@example.com");
+
+      // Large log where the latest auth is in the tail still resolves immediately.
+      const tailLargeLog =
+        `${"x".repeat(300 * 1024)}\n` +
+        "I1203 15:00:00.000 1 server_oauth.go:226] OAuth: authenticated successfully as large@example.com\n";
+      yield* fs.writeFileString(
+        path.join(logDir, "acp-server-20261203_150500-500.log"),
+        tailLargeLog,
+      );
+      expect(yield* readAntigravityAuthenticatedEmail(root)).toBe("large@example.com");
     }),
   );
 });

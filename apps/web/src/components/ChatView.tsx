@@ -3883,6 +3883,7 @@ export default function ChatView(props: ChatViewProps) {
                                           trailing: (
                                             <ComposerTelemetryStrip
                                               inline
+                                              environmentId={environmentId}
                                               contextWindow={activeContextWindow}
                                               providerInstanceId={activeProviderInstanceId}
                                               activeModel={activeTelemetryModel}
@@ -3919,6 +3920,7 @@ export default function ChatView(props: ChatViewProps) {
                                             {hasComposerTelemetryStrip ? (
                                               <ComposerTelemetryStrip
                                                 inline
+                                                environmentId={environmentId}
                                                 contextWindow={activeContextWindow}
                                                 providerInstanceId={activeProviderInstanceId}
                                                 activeModel={activeTelemetryModel}
@@ -3964,6 +3966,7 @@ export default function ChatView(props: ChatViewProps) {
                             {showStandaloneTelemetryStrip && (
                               <div className="pointer-events-auto">
                                 <ComposerTelemetryStrip
+                                  environmentId={environmentId}
                                   contextWindow={activeContextWindow}
                                   providerInstanceId={activeProviderInstanceId}
                                   activeModel={activeTelemetryModel}

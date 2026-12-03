@@ -300,6 +300,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
 
               {visible.usage ? (
                 <ThreadDetailsUsage
+                  environmentId={props.environmentId}
                   providerInstanceId={props.usage.providerInstanceId}
                   activeModel={props.usage.activeModel}
                   providers={props.usage.providers}

@@ -1,4 +1,5 @@
 import type {
+  EnvironmentId,
   ProviderInstanceId,
   ServerProvider,
   ServerProviderUsageWindow,
@@ -15,6 +16,7 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { formatContextWindowCompactionMessage } from "./compaction.logic";
 import { ComposerSurface } from "./ComposerSurface";
+import { useQuotaAccountSelection } from "./quotaAccountPreference";
 import {
   type ActiveSubscriptionSummary,
   type ContextBreakdownSegment,
@@ -25,7 +27,9 @@ import {
   formatLatencyMs,
   formatShortWindowLabel,
   type ModelQuotaResolution,
+  type QuotaAccountOption,
   resolveModelQuotaState,
+  resolveQuotaAccountScopeKey,
   type TurnTelemetrySnapshot,
 } from "./turnTelemetry";
 
@@ -739,18 +743,115 @@ function QuotaRefreshButton({
   );
 }
 
+function QuotaAccountSwitcher({
+  accounts,
+  activeAccountKey,
+  isManualSelection,
+  onSelectAccount,
+}: {
+  readonly accounts: ReadonlyArray<QuotaAccountOption>;
+  readonly activeAccountKey: string | null;
+  readonly isManualSelection: boolean;
+  readonly onSelectAccount: (accountKey: string | null) => void;
+}) {
+  const boundMatches = accounts.filter((account) => account.isBoundMatch);
+  const uniqueBoundKey = boundMatches.length === 1 ? (boundMatches[0]?.key ?? null) : null;
+
+  return (
+    <div
+      data-quota-account-switcher
+      className="flex flex-wrap items-center gap-1"
+      role="group"
+      aria-label="Quota accounts"
+    >
+      {accounts.map((account) => {
+        const isActive = account.key === activeAccountKey;
+        const remaining = account.primaryRemaining;
+        const remainingTone =
+          remaining === null
+            ? "text-muted-foreground/70"
+            : remaining <= 10
+              ? "text-error-foreground"
+              : remaining <= 20
+                ? "text-warning-foreground"
+                : isActive
+                  ? "text-foreground/85"
+                  : "text-muted-foreground/75";
+        const tooltipLabel = [
+          account.detail ?? account.label,
+          account.isBoundMatch ? "Current session" : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+
+        return (
+          <Tooltip key={account.key}>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  aria-pressed={isActive}
+                  data-quota-account-option={account.key}
+                  onClick={() =>
+                    onSelectAccount(account.key === uniqueBoundKey ? null : account.key)
+                  }
+                  className={cn(
+                    "inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-md px-2 py-1 font-mono text-2xs leading-none tabular-nums transition-colors outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-foreground/25",
+                    isActive
+                      ? "bg-foreground/12 font-medium text-foreground ring-1 ring-inset ring-foreground/20"
+                      : "bg-foreground/4 text-muted-foreground hover:bg-foreground/8 hover:text-foreground",
+                  )}
+                />
+              }
+            >
+              <span
+                aria-hidden
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  account.isBoundMatch
+                    ? "bg-success"
+                    : isActive
+                      ? "bg-foreground/60"
+                      : "bg-foreground/25",
+                )}
+              />
+              <span className="max-w-36 truncate">{account.label}</span>
+              {remaining !== null ? (
+                <span className={cn("shrink-0", remainingTone)}>{remaining}%</span>
+              ) : null}
+            </TooltipTrigger>
+            <TooltipPopup side="top">{tooltipLabel}</TooltipPopup>
+          </Tooltip>
+        );
+      })}
+      {isManualSelection ? (
+        <button
+          type="button"
+          onClick={() => onSelectAccount(null)}
+          data-quota-account-reset
+          className="inline-flex cursor-pointer items-center rounded-md px-1.5 py-1 text-2xs leading-none text-muted-foreground/75 transition-colors hover:bg-foreground/8 hover:text-foreground"
+        >
+          Auto
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export function ModelQuotaDetailCard({
   quota,
   now,
   onOpenUsageLimits,
   onRefreshQuota,
   isRefreshingQuota = false,
+  onSelectAccount,
 }: {
   readonly quota: Exclude<ModelQuotaResolution, { readonly kind: "none" }>;
   readonly now: number;
   readonly onOpenUsageLimits?: (() => void) | undefined;
   readonly onRefreshQuota?: (() => void) | undefined;
   readonly isRefreshingQuota?: boolean | undefined;
+  readonly onSelectAccount?: ((accountKey: string | null) => void) | undefined;
 }) {
   if (quota.kind === "unmetered-model") {
     return (
@@ -790,13 +891,20 @@ export function ModelQuotaDetailCard({
     );
   }
 
+  const availableAccounts = quota.availableAccounts ?? [];
+  const hasAccountSwitcher =
+    onSelectAccount !== undefined &&
+    (availableAccounts.length > 1 ||
+      (Boolean(quota.isManualAccountSelection) && availableAccounts.length > 0));
+  const headerPlan = hasAccountSwitcher ? (quota.activeAccountPlan ?? quota.plan) : quota.plan;
+
   return (
     <div className="flex flex-col gap-2.5 py-0.5">
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className="truncate text-xs font-medium text-foreground">
             {quota.label}
-            {quota.modelLabel ? ` · ${quota.modelLabel}` : ""}
+            {!hasAccountSwitcher && quota.modelLabel ? ` · ${quota.modelLabel}` : ""}
           </span>
           {quota.sourceLabel || quota.isRoutedMatch ? (
             <span className="shrink-0 rounded bg-foreground/8 px-1 py-0.5 font-mono text-2xs text-muted-foreground">
@@ -804,10 +912,10 @@ export function ModelQuotaDetailCard({
             </span>
           ) : null}
         </div>
-        {quota.plan || onRefreshQuota ? (
+        {headerPlan || onRefreshQuota ? (
           <div className="flex shrink-0 items-center gap-1">
-            {quota.plan ? (
-              <span className="shrink-0 text-2xs text-muted-foreground">{quota.plan}</span>
+            {headerPlan ? (
+              <span className="shrink-0 text-2xs text-muted-foreground">{headerPlan}</span>
             ) : null}
             {onRefreshQuota ? (
               <QuotaRefreshButton onRefresh={onRefreshQuota} isRefreshing={isRefreshingQuota} />
@@ -815,6 +923,22 @@ export function ModelQuotaDetailCard({
           </div>
         ) : null}
       </div>
+
+      {hasAccountSwitcher ? (
+        <QuotaAccountSwitcher
+          accounts={availableAccounts}
+          activeAccountKey={quota.activeAccountKey ?? null}
+          isManualSelection={quota.isManualAccountSelection === true}
+          onSelectAccount={onSelectAccount}
+        />
+      ) : quota.activeAccountDetail ? (
+        <div className="flex items-center gap-1.5 text-2xs text-muted-foreground/80">
+          {quota.isBoundAccountMatch ? (
+            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />
+          ) : null}
+          <span className="truncate font-mono">{quota.activeAccountDetail}</span>
+        </div>
+      ) : null}
 
       {quota.unavailableNotice ? (
         <p className="text-xs text-muted-foreground">{quota.unavailableNotice}</p>
@@ -848,6 +972,7 @@ export function ModelQuotaDetailCard({
 }
 
 function SubscriptionQuotaControl({
+  environmentId,
   providerInstanceId,
   activeModel,
   providers,
@@ -856,6 +981,7 @@ function SubscriptionQuotaControl({
   onRefreshQuota,
   isRefreshingQuota = false,
 }: {
+  readonly environmentId?: EnvironmentId | null | undefined;
   readonly providerInstanceId: ProviderInstanceId | null;
   readonly activeModel?: string | null | undefined;
   readonly providers: readonly ServerProvider[];
@@ -866,11 +992,19 @@ function SubscriptionQuotaControl({
 }) {
   const nowMinute = useNowMinute();
   const now = Date.parse(`${nowMinute}:00Z`);
+  const accountScopeKey = resolveQuotaAccountScopeKey({
+    environmentId,
+    providerInstanceId,
+    providers,
+    activeModel,
+  });
+  const [selectedAccountKey, setSelectedAccountKey] = useQuotaAccountSelection(accountScopeKey);
   const quota = resolveModelQuotaState({
     providerInstanceId,
     providers,
     sources,
     activeModel,
+    preferredAccountKey: selectedAccountKey,
     now,
   });
   if (quota.kind === "none") return null;
@@ -912,7 +1046,14 @@ function SubscriptionQuotaControl({
   );
   const summaryLabel = quota.unavailableNotice
     ? `${quota.label} quota unavailable`
-    : inlineWindows.map((window) => `${window.label} ${remainingPercent(window)}% left`).join(", ");
+    : [
+        quota.activeAccountLabel ? `${quota.activeAccountLabel}:` : null,
+        inlineWindows
+          .map((window) => `${window.label} ${remainingPercent(window)}% left`)
+          .join(", "),
+      ]
+        .filter(Boolean)
+        .join(" ");
 
   return (
     <Popover>
@@ -982,6 +1123,7 @@ function SubscriptionQuotaControl({
           onOpenUsageLimits={onOpenUsageLimits}
           onRefreshQuota={onRefreshQuota}
           isRefreshingQuota={isRefreshingQuota}
+          onSelectAccount={setSelectedAccountKey}
         />
       </PopoverPopup>
     </Popover>
@@ -989,6 +1131,7 @@ function SubscriptionQuotaControl({
 }
 
 export function ComposerTelemetryStrip({
+  environmentId,
   contextWindow,
   providerInstanceId,
   activeModel,
@@ -1009,6 +1152,7 @@ export function ComposerTelemetryStrip({
   compactDisabled = false,
   inline = false,
 }: {
+  readonly environmentId?: EnvironmentId | null | undefined;
   readonly contextWindow: ContextWindowSnapshot | null;
   readonly providerInstanceId: ProviderInstanceId | null;
   readonly activeModel?: string | null | undefined;
@@ -1063,6 +1207,7 @@ export function ComposerTelemetryStrip({
           />
         ) : null}
         <SubscriptionQuotaControl
+          environmentId={environmentId}
           providerInstanceId={providerInstanceId}
           activeModel={activeModel}
           providers={providers}
@@ -1112,6 +1257,7 @@ export function ComposerTelemetryStrip({
       </div>
       <div className="ms-auto flex shrink-0 items-center">
         <SubscriptionQuotaControl
+          environmentId={environmentId}
           providerInstanceId={providerInstanceId}
           activeModel={activeModel}
           providers={providers}

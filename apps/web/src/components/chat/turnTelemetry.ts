@@ -1,4 +1,5 @@
 import type {
+  EnvironmentId,
   OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
   OrchestrationV2RunAttempt,
@@ -76,16 +77,35 @@ export interface ActiveSubscriptionSummary {
   readonly windows: ReadonlyArray<ServerProviderUsageWindow>;
 }
 
+export interface QuotaAccountOption {
+  readonly key: string;
+  readonly label: string;
+  readonly detail: string | null;
+  readonly email: string | null;
+  readonly workspaceId: string | null;
+  readonly plan: string | null;
+  readonly sourceLabel: string | null;
+  readonly isBoundMatch: boolean;
+  readonly primaryRemaining: number | null;
+}
+
 export type ModelQuotaResolution =
   | {
       readonly kind: "subscription";
       readonly label: string;
       readonly plan: string | null;
+      readonly activeAccountPlan?: string | null | undefined;
       readonly modelLabel: string | null;
       readonly driver: ProviderDriverKind;
       readonly matchedInstanceId: ProviderInstanceId | null;
       readonly isRoutedMatch: boolean;
       readonly sourceLabel?: string | null | undefined;
+      readonly activeAccountKey?: string | null | undefined;
+      readonly activeAccountLabel?: string | null | undefined;
+      readonly activeAccountDetail?: string | null | undefined;
+      readonly isBoundAccountMatch?: boolean | undefined;
+      readonly isManualAccountSelection?: boolean | undefined;
+      readonly availableAccounts?: ReadonlyArray<QuotaAccountOption> | undefined;
       readonly limits: ServerProviderUsageLimits;
       readonly primaryWindows: ReadonlyArray<ServerProviderUsageWindow>;
       readonly siblingWindows: ReadonlyArray<ServerProviderUsageWindow>;
@@ -597,6 +617,7 @@ export function formatCompactTokenCount(value: number): string {
 
 const ROUTE_PREFIX_TO_DRIVER: Readonly<Record<string, ProviderDriverKind>> = {
   antigravity: "antigravity" as ProviderDriverKind,
+  "agy-cli": "antigravity" as ProviderDriverKind,
   codex: "codex" as ProviderDriverKind,
   openai: "codex" as ProviderDriverKind,
   claude: "claudeAgent" as ProviderDriverKind,
@@ -690,7 +711,7 @@ const WINDOW_KIND_PRIORITY: Record<ServerProviderUsageWindow["kind"], number> = 
 const DRIVER_NATIVE_PROVIDER_IDS: Readonly<Record<string, ReadonlyArray<string>>> = {
   claudeAgent: ["claude", "anthropic"],
   codex: ["codex", "openai"],
-  antigravity: ["antigravity"],
+  antigravity: ["antigravity", "agy-cli"],
   cursor: ["cursor"],
   grok: ["grok", "xai"],
   opencode: ["opencode", "opencode-go"],
@@ -832,6 +853,180 @@ function formatSourceAccountPlan(plan: string | undefined, totalMatches: number)
   return trimmed;
 }
 
+function normalizeEmail(value: string | null | undefined): string | null {
+  const trimmed = value?.trim().toLowerCase();
+  return trimmed && trimmed.includes("@") ? trimmed : null;
+}
+
+function normalizeWorkspaceId(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : null;
+}
+
+interface AccountIdentityRef {
+  readonly email: string | null | undefined;
+  readonly workspaceId: string | null | undefined;
+}
+
+function buildKnownWorkspacesByEmail(
+  entries: Iterable<AccountIdentityRef>,
+): ReadonlyMap<string, ReadonlySet<string>> {
+  const byEmail = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    const email = normalizeEmail(entry.email);
+    const workspaceId = normalizeWorkspaceId(entry.workspaceId);
+    if (email !== null && workspaceId !== null) {
+      let workspaces = byEmail.get(email);
+      if (!workspaces) {
+        workspaces = new Set();
+        byEmail.set(email, workspaces);
+      }
+      workspaces.add(workspaceId);
+    }
+  }
+  return byEmail;
+}
+
+function resolveAccountIdentityKey(
+  entry: AccountIdentityRef,
+  knownWorkspacesByEmail: ReadonlyMap<string, ReadonlySet<string>>,
+): string | null {
+  const email = normalizeEmail(entry.email);
+  if (email === null) return null;
+  const workspaceId = normalizeWorkspaceId(entry.workspaceId);
+  if (workspaceId !== null) return `${email}:${workspaceId}`;
+  const known = knownWorkspacesByEmail.get(email);
+  if (!known || known.size === 0) return email;
+  if (known.size === 1) {
+    const [onlyWorkspaceId] = known;
+    return `${email}:${onlyWorkspaceId}`;
+  }
+  return null;
+}
+
+function isSameAccountIdentity(
+  left: AccountIdentityRef,
+  right: AccountIdentityRef,
+  knownWorkspacesByEmail: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  const leftKey = resolveAccountIdentityKey(left, knownWorkspacesByEmail);
+  if (leftKey === null) return false;
+  return leftKey === resolveAccountIdentityKey(right, knownWorkspacesByEmail);
+}
+
+function emailLocalPart(email: string): string {
+  const atIndex = email.indexOf("@");
+  return atIndex > 0 ? email.slice(0, atIndex) : email;
+}
+
+function isGenericAccountDisplayName(
+  displayName: string | undefined,
+  driver: ProviderDriverKind,
+  sourceLabel: string | undefined,
+): boolean {
+  const trimmed = displayName?.trim().toLowerCase();
+  if (!trimmed) return true;
+  if (trimmed === String(driver).toLowerCase()) return true;
+  if (sourceLabel && trimmed === sourceLabel.trim().toLowerCase()) return true;
+  return (
+    trimmed === "antigravity" ||
+    trimmed === "agy-cli" ||
+    trimmed === "codex" ||
+    trimmed === "claude" ||
+    trimmed === "claude code" ||
+    trimmed === "cursor" ||
+    trimmed === "grok" ||
+    trimmed === "opencode" ||
+    trimmed === "zcode"
+  );
+}
+
+function computePrimaryRemaining(
+  limits: ServerProviderUsageLimits,
+  driver: ServerProvider["driver"],
+  activeModel: string | null | undefined,
+): number | null {
+  const picked = selectPrimaryUsageWindows({ limits, driver, activeModel, maxInline: 2 });
+  if (picked.inline.length === 0) return null;
+  return picked.inline.reduce((min, window) => Math.min(min, remainingPercent(window)), 100);
+}
+
+function buildSourceAccountOptions(
+  candidates: ReadonlyArray<{
+    readonly key: string;
+    readonly source: UsageLimitSourceSnapshot;
+    readonly account: UsageLimitSourceAccount;
+    readonly isBoundMatch: boolean;
+  }>,
+  activeModel: string | null | undefined,
+): ReadonlyArray<QuotaAccountOption> {
+  const localPartCounts = new Map<string, number>();
+  const fullEmailCounts = new Map<string, number>();
+  for (const candidate of candidates) {
+    const email = normalizeEmail(candidate.account.email);
+    if (!email) continue;
+    const local = emailLocalPart(email);
+    localPartCounts.set(local, (localPartCounts.get(local) ?? 0) + 1);
+    fullEmailCounts.set(email, (fullEmailCounts.get(email) ?? 0) + 1);
+  }
+
+  return candidates.map((candidate, index) => {
+    const email = candidate.account.email?.trim() || null;
+    const normalizedEmail = normalizeEmail(email);
+    const workspaceId = normalizeWorkspaceId(candidate.account.workspaceId);
+    const sourceLabel =
+      candidate.source.kind === "magpie" ? "Magpie" : candidate.source.label || null;
+    const customAlias = !isGenericAccountDisplayName(
+      candidate.account.displayName,
+      candidate.account.driver,
+      sourceLabel ?? undefined,
+    )
+      ? candidate.account.displayName!.trim()
+      : null;
+
+    let label: string;
+    if (customAlias) {
+      label = customAlias;
+    } else if (email && normalizedEmail) {
+      const local = emailLocalPart(email);
+      const duplicateFullEmail = (fullEmailCounts.get(normalizedEmail) ?? 0) > 1;
+      const duplicateLocal = (localPartCounts.get(emailLocalPart(normalizedEmail)) ?? 0) > 1;
+      if (duplicateFullEmail && workspaceId) {
+        label = `${local} · ${workspaceId}`;
+      } else if (duplicateFullEmail && candidate.account.plan?.trim()) {
+        label = `${local} · ${candidate.account.plan.trim()}`;
+      } else if (duplicateLocal && !duplicateFullEmail) {
+        label = email;
+      } else {
+        label = local;
+      }
+    } else {
+      label =
+        candidates.length > 1
+          ? `Account ${index + 1}`
+          : candidate.account.displayName?.trim() || candidate.account.id;
+    }
+
+    const detail = email && workspaceId ? `${email} (${workspaceId})` : (email ?? workspaceId);
+
+    return {
+      key: candidate.key,
+      label,
+      detail,
+      email,
+      workspaceId,
+      plan: candidate.account.plan?.trim() || null,
+      sourceLabel,
+      isBoundMatch: candidate.isBoundMatch,
+      primaryRemaining: computePrimaryRemaining(
+        candidate.account.usageLimits,
+        candidate.account.driver,
+        activeModel,
+      ),
+    };
+  });
+}
+
 function scoreSourceAccount(
   account: UsageLimitSourceAccount,
   activeModel: string | null | undefined,
@@ -846,13 +1041,29 @@ function scoreSourceAccount(
   );
   const maxUsed = pool.reduce((max, window) => Math.max(max, window.usedPercent), 0);
   const minRemaining = pool.reduce((min, window) => Math.min(min, remainingPercent(window)), 100);
-  const isActivelySpending = maxUsed > 0 && minRemaining > 0;
   let score = 0;
   if (hasSpecificBonus) score += 1_000;
-  if (isActivelySpending) score += 500 + maxUsed;
-  else if (minRemaining > 0) score += 200;
-  else score += minRemaining;
+  // Prefer actively used accounts that still have healthy headroom over idle standby,
+  // while never rewarding nearly-exhausted accounts (<=10% left) above healthy ones.
+  if (maxUsed > 0 && minRemaining > 10) score += 500 + minRemaining;
+  else if (minRemaining > 10) score += 300 + minRemaining;
+  else if (minRemaining > 0) score += 100 + minRemaining;
   return score;
+}
+
+interface ResolvedSourceAccount {
+  readonly key: string;
+  readonly source: UsageLimitSourceSnapshot;
+  readonly account: UsageLimitSourceAccount;
+  readonly label: string;
+  readonly plan: string | null;
+  readonly activeAccountPlan: string | null;
+  readonly sourceLabel: string;
+  readonly activeAccountLabel: string | null;
+  readonly activeAccountDetail: string | null;
+  readonly isBoundMatch: boolean;
+  readonly isManualSelection: boolean;
+  readonly availableAccounts: ReadonlyArray<QuotaAccountOption>;
 }
 
 function resolveUsableSourceAccount(input: {
@@ -860,24 +1071,27 @@ function resolveUsableSourceAccount(input: {
   readonly vendorPrefix?: string | null | undefined;
   readonly driver?: ProviderDriverKind | null | undefined;
   readonly activeModel?: string | null | undefined;
-}): {
-  readonly source: UsageLimitSourceSnapshot;
-  readonly account: UsageLimitSourceAccount;
-  readonly label: string;
-  readonly plan: string | null;
-  readonly sourceLabel: string;
-} | null {
+  readonly boundEmail?: string | null | undefined;
+  readonly boundWorkspaceId?: string | null | undefined;
+  readonly boundFingerprint?: string | null | undefined;
+  readonly peerIdentities?: ReadonlyArray<AccountIdentityRef> | undefined;
+  readonly preferredAccountKey?: string | null | undefined;
+}): ResolvedSourceAccount | null {
   const vendor = input.vendorPrefix?.trim().toLowerCase() || null;
   const driver = input.driver ?? null;
   const nativeDriverIds =
     driver !== null
       ? new Set(DRIVER_NATIVE_PROVIDER_IDS[String(driver)] ?? [String(driver).toLowerCase()])
       : null;
+  const targetEmail = normalizeEmail(input.boundEmail);
+  const targetWorkspaceId = normalizeWorkspaceId(input.boundWorkspaceId);
+  const targetFingerprint = input.boundFingerprint?.trim() || null;
+  const preferredKey = input.preferredAccountKey?.trim() || null;
 
-  const candidates: Array<{
+  const matchedEntries: Array<{
+    readonly key: string;
     readonly source: UsageLimitSourceSnapshot;
     readonly account: UsageLimitSourceAccount;
-    readonly score: number;
   }> = [];
 
   for (const source of input.sources) {
@@ -888,7 +1102,11 @@ function resolveUsableSourceAccount(input: {
       const providerIds = accountProviderIds(account);
       let matched = false;
       if (vendor !== null) {
-        matched = providerIds.has(vendor) || account.id.toLowerCase().startsWith(`${vendor}:`);
+        matched =
+          providerIds.has(vendor) ||
+          account.id.toLowerCase().startsWith(`${vendor}:`) ||
+          (vendor === "antigravity" && providerIds.has("agy-cli")) ||
+          (vendor === "agy-cli" && providerIds.has("antigravity"));
       } else if (driver !== null && account.driver === driver) {
         if (providerIds.size === 0) {
           matched = true;
@@ -897,25 +1115,73 @@ function resolveUsableSourceAccount(input: {
         }
       }
       if (!matched) continue;
-      candidates.push({
+      matchedEntries.push({
+        key: `${source.id}:${account.id}`,
         source,
         account,
-        score: scoreSourceAccount(account, input.activeModel),
       });
     }
   }
 
-  if (candidates.length === 0) return null;
-  candidates.sort((left, right) => right.score - left.score);
-  const winner = candidates[0]!;
+  if (matchedEntries.length === 0) return null;
+
+  const knownWorkspacesByEmail = buildKnownWorkspacesByEmail([
+    ...(input.peerIdentities ?? []),
+    { email: targetEmail, workspaceId: targetWorkspaceId },
+    ...matchedEntries.map((entry) => ({
+      email: entry.account.email,
+      workspaceId: entry.account.workspaceId,
+    })),
+  ]);
+
+  const candidates = matchedEntries.map(({ key, source, account }) => {
+    const accountFingerprint = account.usageLimits.credentialFingerprint?.trim() || null;
+    const isBoundMatch =
+      isSameAccountIdentity(
+        { email: targetEmail, workspaceId: targetWorkspaceId },
+        { email: account.email, workspaceId: account.workspaceId },
+        knownWorkspacesByEmail,
+      ) ||
+      (targetFingerprint !== null &&
+        accountFingerprint === targetFingerprint &&
+        (targetWorkspaceId === null ||
+          normalizeWorkspaceId(account.workspaceId) === null ||
+          normalizeWorkspaceId(account.workspaceId) === targetWorkspaceId));
+    return {
+      key,
+      source,
+      account,
+      isBoundMatch,
+      score: scoreSourceAccount(account, input.activeModel),
+    };
+  });
+  candidates.sort((left, right) => {
+    if (left.isBoundMatch !== right.isBoundMatch) return left.isBoundMatch ? -1 : 1;
+    return right.score - left.score;
+  });
+
+  const manualMatch =
+    preferredKey !== null
+      ? candidates.find((candidate) => candidate.key === preferredKey)
+      : undefined;
+  const winner = manualMatch ?? candidates[0]!;
+  const availableAccounts = buildSourceAccountOptions(candidates, input.activeModel);
+  const activeOption = availableAccounts.find((option) => option.key === winner.key) ?? null;
   const label =
     winner.account.displayName?.trim() || winner.source.label || String(winner.account.driver);
   return {
+    key: winner.key,
     source: winner.source,
     account: winner.account,
     label,
     plan: formatSourceAccountPlan(winner.account.plan, candidates.length),
+    activeAccountPlan: winner.account.plan?.trim() || null,
     sourceLabel: winner.source.kind === "magpie" ? "Magpie" : winner.source.label,
+    activeAccountLabel: activeOption?.label ?? null,
+    activeAccountDetail: activeOption?.detail ?? null,
+    isBoundMatch: winner.isBoundMatch,
+    isManualSelection: manualMatch !== undefined,
+    availableAccounts,
   };
 }
 
@@ -1037,6 +1303,138 @@ function resolveUsableProviderForDriver(input: {
   return null;
 }
 
+/** Stable persistence scope key for manual quota account selection. */
+export function resolveQuotaAccountScopeKey(input: {
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly providerInstanceId: ProviderInstanceId | null;
+  readonly providers: readonly ServerProvider[];
+  readonly activeModel?: string | null | undefined;
+}): string | null {
+  const selected =
+    input.providerInstanceId !== null
+      ? input.providers.find((provider) => provider.instanceId === input.providerInstanceId)
+      : undefined;
+  const parsed = parseModelQuotaTarget(input.activeModel);
+  const envPrefix = input.environmentId ? `env:${String(input.environmentId)}:` : "";
+  if (parsed?.externalVendor) {
+    return `${envPrefix}vendor:${parsed.externalVendor}`;
+  }
+  if (parsed?.targetDriver && selected && parsed.targetDriver !== selected.driver) {
+    return `${envPrefix}driver:${String(parsed.targetDriver)}`;
+  }
+  if (
+    selected &&
+    isNonClaudeModelOnClaudeDriver(selected.driver, parsed) &&
+    parsed &&
+    !parsed.externalVendor &&
+    parsed.bareModel.toLowerCase().startsWith("glm")
+  ) {
+    return `${envPrefix}vendor:zcode`;
+  }
+  if (selected) {
+    return `${envPrefix}instance:${String(selected.instanceId)}`;
+  }
+  return null;
+}
+
+function filterOutNativeDuplicate(
+  options: ReadonlyArray<QuotaAccountOption>,
+  native: AccountIdentityRef,
+  peerIdentities?: ReadonlyArray<AccountIdentityRef> | undefined,
+  keepKey?: string | null | undefined,
+): ReadonlyArray<QuotaAccountOption> {
+  const nativeEmail = normalizeEmail(native.email);
+  if (nativeEmail === null) return options;
+  const knownWorkspacesByEmail = buildKnownWorkspacesByEmail([
+    ...(peerIdentities ?? []),
+    native,
+    ...options,
+  ]);
+  return options.filter((option) => {
+    if (keepKey && option.key === keepKey) return true;
+    return !isSameAccountIdentity(native, option, knownWorkspacesByEmail);
+  });
+}
+
+function buildSourceQuotaResolution(input: {
+  readonly resolved: ResolvedSourceAccount;
+  readonly modelLabel: string | null;
+  readonly activeModel: string | null | undefined;
+  readonly extraAccountOptions?: ReadonlyArray<QuotaAccountOption> | undefined;
+  readonly dedupeNative?: AccountIdentityRef | undefined;
+  readonly peerIdentities?: ReadonlyArray<AccountIdentityRef> | undefined;
+}): Extract<ModelQuotaResolution, { readonly kind: "subscription" }> {
+  const picked = selectPrimaryUsageWindows({
+    limits: input.resolved.account.usageLimits,
+    driver: input.resolved.account.driver,
+    activeModel: input.activeModel,
+    maxInline: 2,
+  });
+  const filteredSources = input.dedupeNative
+    ? filterOutNativeDuplicate(
+        input.resolved.availableAccounts,
+        input.dedupeNative,
+        input.peerIdentities,
+        input.resolved.key,
+      )
+    : input.resolved.availableAccounts;
+  const availableAccounts =
+    input.extraAccountOptions && input.extraAccountOptions.length > 0
+      ? [...input.extraAccountOptions, ...filteredSources]
+      : filteredSources;
+  return {
+    kind: "subscription",
+    label: input.resolved.label,
+    plan: input.resolved.plan,
+    activeAccountPlan: input.resolved.activeAccountPlan,
+    modelLabel: input.modelLabel,
+    driver: input.resolved.account.driver,
+    matchedInstanceId: null,
+    isRoutedMatch: true,
+    sourceLabel: input.resolved.sourceLabel,
+    activeAccountKey: input.resolved.key,
+    activeAccountLabel: input.resolved.activeAccountLabel,
+    activeAccountDetail: input.resolved.activeAccountDetail,
+    isBoundAccountMatch: input.resolved.isBoundMatch,
+    isManualAccountSelection: input.resolved.isManualSelection,
+    availableAccounts,
+    limits: input.resolved.account.usageLimits,
+    primaryWindows: picked.inline,
+    siblingWindows: picked.sibling,
+    unavailableNotice: null,
+  };
+}
+
+function makeNativeAccountOption(input: {
+  readonly provider: ServerProvider;
+  readonly limits: ServerProviderUsageLimits;
+  readonly plan: string | null;
+  readonly activeModel: string | null | undefined;
+}): QuotaAccountOption {
+  const email = input.provider.auth.email?.trim() || null;
+  const workspaceId = normalizeWorkspaceId(input.provider.auth.workspaceId);
+  const baseLabel = email
+    ? emailLocalPart(email)
+    : input.provider.displayName?.trim() || String(input.provider.driver);
+  const label = workspaceId ? `${baseLabel} · ${workspaceId}` : baseLabel;
+  const detail = email && workspaceId ? `${email} (${workspaceId})` : (email ?? workspaceId);
+  return {
+    key: `native:${String(input.provider.instanceId)}`,
+    label,
+    detail,
+    email,
+    workspaceId,
+    plan: input.plan,
+    sourceLabel: null,
+    isBoundMatch: true,
+    primaryRemaining: computePrimaryRemaining(
+      input.limits,
+      input.provider.driver,
+      input.activeModel,
+    ),
+  };
+}
+
 /**
  * Resolves quota at model granularity first so custom-routed models (e.g. zcode/GLM-5.3 or
  * antigravity/gemini-4-argon through Magpie) match their exact subscription pool and never
@@ -1047,6 +1445,7 @@ export function resolveModelQuotaState(input: {
   readonly providers: readonly ServerProvider[];
   readonly sources: UsageLimitSourceSnapshots;
   readonly activeModel?: string | null | undefined;
+  readonly preferredAccountKey?: string | null | undefined;
   readonly now: number;
 }): ModelQuotaResolution {
   const selected =
@@ -1061,40 +1460,79 @@ export function resolveModelQuotaState(input: {
       sources: input.sources,
       vendorPrefix: parsed.externalVendor,
       activeModel: parsed.normalized,
+      preferredAccountKey: input.preferredAccountKey,
     });
     if (vendorSource) {
-      const picked = selectPrimaryUsageWindows({
-        limits: vendorSource.account.usageLimits,
-        driver: vendorSource.account.driver,
-        activeModel: parsed.normalized,
-        maxInline: 2,
-      });
-      return {
-        kind: "subscription",
-        label: vendorSource.label,
-        plan: vendorSource.plan,
+      return buildSourceQuotaResolution({
+        resolved: vendorSource,
         modelLabel: parsed.bareModel,
-        driver: vendorSource.account.driver,
-        matchedInstanceId: null,
-        isRoutedMatch: true,
-        sourceLabel: vendorSource.sourceLabel,
-        limits: vendorSource.account.usageLimits,
-        primaryWindows: picked.inline,
-        siblingWindows: picked.sibling,
-        unavailableNotice: null,
-      };
+        activeModel: parsed.normalized,
+      });
     }
   }
 
   // 2. Model explicitly names another provider prefix (e.g. antigravity/gemini-4-argon or codex/gpt-6-astra).
   if (parsed?.targetDriver && selected && parsed.targetDriver !== selected.driver) {
+    const matchingDriverProvider = input.providers.find(
+      (provider) =>
+        provider.driver === parsed.targetDriver && provider.enabled && provider.installed,
+    );
     const routed = resolveUsableProviderForDriver({
       driver: parsed.targetDriver,
       providers: input.providers,
       sources: input.sources,
       now: input.now,
     });
+    const routedPeerIdentities = input.providers
+      .filter((provider) => provider.driver === parsed.targetDriver && provider.enabled)
+      .map((provider) => ({
+        email: provider.auth.email,
+        workspaceId: provider.auth.workspaceId,
+      }));
+    const routedSource = resolveUsableSourceAccount({
+      sources: input.sources,
+      vendorPrefix: parsed.routePrefix,
+      driver: parsed.targetDriver,
+      activeModel: parsed.bareModel,
+      boundEmail: routed?.provider.auth.email ?? matchingDriverProvider?.auth.email,
+      boundWorkspaceId:
+        routed?.provider.auth.workspaceId ?? matchingDriverProvider?.auth.workspaceId,
+      boundFingerprint:
+        routed?.limits.credentialFingerprint ??
+        matchingDriverProvider?.usageLimits?.credentialFingerprint,
+      peerIdentities: routedPeerIdentities,
+      preferredAccountKey: input.preferredAccountKey,
+    });
     if (routed) {
+      const nativeOption = makeNativeAccountOption({
+        provider: routed.provider,
+        limits: routed.limits,
+        plan: routed.plan,
+        activeModel: parsed.bareModel,
+      });
+      const nonDuplicateSources = routedSource
+        ? filterOutNativeDuplicate(
+            routedSource.availableAccounts,
+            {
+              email: routed.provider.auth.email,
+              workspaceId: routed.provider.auth.workspaceId,
+            },
+            routedPeerIdentities,
+          )
+        : [];
+      if (routedSource?.isManualSelection && input.preferredAccountKey !== nativeOption.key) {
+        return buildSourceQuotaResolution({
+          resolved: routedSource,
+          modelLabel: parsed.bareModel,
+          activeModel: parsed.bareModel,
+          extraAccountOptions: [nativeOption],
+          dedupeNative: {
+            email: routed.provider.auth.email,
+            workspaceId: routed.provider.auth.workspaceId,
+          },
+          peerIdentities: routedPeerIdentities,
+        });
+      }
       const picked = selectPrimaryUsageWindows({
         limits: routed.limits,
         driver: routed.provider.driver,
@@ -1105,43 +1543,29 @@ export function resolveModelQuotaState(input: {
         kind: "subscription",
         label: routed.label,
         plan: routed.plan,
+        activeAccountPlan: routed.plan,
         modelLabel: parsed.bareModel,
         driver: routed.provider.driver,
         matchedInstanceId: routed.provider.instanceId,
         isRoutedMatch: true,
+        activeAccountKey: nativeOption.key,
+        activeAccountLabel: nativeOption.label,
+        activeAccountDetail: nativeOption.detail,
+        isBoundAccountMatch: true,
+        isManualAccountSelection: false,
+        availableAccounts: [nativeOption, ...nonDuplicateSources],
         limits: routed.limits,
         primaryWindows: picked.inline,
         siblingWindows: picked.sibling,
         unavailableNotice: null,
       };
     }
-    const routedSource = resolveUsableSourceAccount({
-      sources: input.sources,
-      vendorPrefix: parsed.routePrefix,
-      driver: parsed.targetDriver,
-      activeModel: parsed.bareModel,
-    });
     if (routedSource) {
-      const picked = selectPrimaryUsageWindows({
-        limits: routedSource.account.usageLimits,
-        driver: routedSource.account.driver,
-        activeModel: parsed.bareModel,
-        maxInline: 2,
-      });
-      return {
-        kind: "subscription",
-        label: routedSource.label,
-        plan: routedSource.plan,
+      return buildSourceQuotaResolution({
+        resolved: routedSource,
         modelLabel: parsed.bareModel,
-        driver: routedSource.account.driver,
-        matchedInstanceId: null,
-        isRoutedMatch: true,
-        sourceLabel: routedSource.sourceLabel,
-        limits: routedSource.account.usageLimits,
-        primaryWindows: picked.inline,
-        siblingWindows: picked.sibling,
-        unavailableNotice: null,
-      };
+        activeModel: parsed.bareModel,
+      });
     }
   }
 
@@ -1156,28 +1580,14 @@ export function resolveModelQuotaState(input: {
         sources: input.sources,
         vendorPrefix: inferredVendor,
         activeModel: `${inferredVendor}/${parsed.bareModel}`,
+        preferredAccountKey: input.preferredAccountKey,
       });
       if (inferredSource) {
-        const picked = selectPrimaryUsageWindows({
-          limits: inferredSource.account.usageLimits,
-          driver: inferredSource.account.driver,
-          activeModel: `${inferredVendor}/${parsed.bareModel}`,
-          maxInline: 2,
-        });
-        return {
-          kind: "subscription",
-          label: inferredSource.label,
-          plan: inferredSource.plan,
+        return buildSourceQuotaResolution({
+          resolved: inferredSource,
           modelLabel: parsed.bareModel,
-          driver: inferredSource.account.driver,
-          matchedInstanceId: null,
-          isRoutedMatch: true,
-          sourceLabel: inferredSource.sourceLabel,
-          limits: inferredSource.account.usageLimits,
-          primaryWindows: picked.inline,
-          siblingWindows: picked.sibling,
-          unavailableNotice: null,
-        };
+          activeModel: `${inferredVendor}/${parsed.bareModel}`,
+        });
       }
     }
   }
@@ -1203,6 +1613,24 @@ export function resolveModelQuotaState(input: {
 
   if (!selected) return { kind: "none" };
 
+  const activeModelForDriver = parsed?.bareModel ?? input.activeModel;
+  const driverPeerIdentities = input.providers
+    .filter((provider) => provider.driver === selected.driver && provider.enabled)
+    .map((provider) => ({
+      email: provider.auth.email,
+      workspaceId: provider.auth.workspaceId,
+    }));
+  const driverSource = resolveUsableSourceAccount({
+    sources: input.sources,
+    driver: selected.driver,
+    activeModel: activeModelForDriver,
+    boundEmail: selected.auth.email,
+    boundWorkspaceId: selected.auth.workspaceId,
+    boundFingerprint: selected.usageLimits?.credentialFingerprint,
+    peerIdentities: driverPeerIdentities,
+    preferredAccountKey: input.preferredAccountKey,
+  });
+
   // 5. Native subscription provider (if directly authenticated and usable).
   if (!customEndpoint) {
     const report = collectProviderUsageLimits(
@@ -1216,20 +1644,57 @@ export function resolveModelQuotaState(input: {
     );
     const limits = reportAccount?.limits ?? selected.usageLimits ?? null;
     if (limits && limitsNotice(limits) === null && limits.windows.length > 0) {
+      const plan = reportAccount?.plan ?? selected.auth.label ?? null;
+      const nativeOption = makeNativeAccountOption({
+        provider: selected,
+        limits,
+        plan,
+        activeModel: activeModelForDriver,
+      });
+      const nonDuplicateSources = driverSource
+        ? filterOutNativeDuplicate(
+            driverSource.availableAccounts,
+            {
+              email: selected.auth.email,
+              workspaceId: selected.auth.workspaceId,
+            },
+            driverPeerIdentities,
+          )
+        : [];
+      if (driverSource?.isManualSelection && input.preferredAccountKey !== nativeOption.key) {
+        return buildSourceQuotaResolution({
+          resolved: driverSource,
+          modelLabel: parsed?.bareModel ?? null,
+          activeModel: activeModelForDriver,
+          extraAccountOptions: [nativeOption],
+          dedupeNative: {
+            email: selected.auth.email,
+            workspaceId: selected.auth.workspaceId,
+          },
+          peerIdentities: driverPeerIdentities,
+        });
+      }
       const picked = selectPrimaryUsageWindows({
         limits,
         driver: selected.driver,
-        activeModel: parsed?.bareModel ?? input.activeModel,
+        activeModel: activeModelForDriver,
         maxInline: 2,
       });
       return {
         kind: "subscription",
         label: reportAccount?.displayName ?? selected.displayName ?? String(selected.driver),
-        plan: reportAccount?.plan ?? selected.auth.label ?? null,
+        plan,
+        activeAccountPlan: plan,
         modelLabel: parsed?.bareModel ?? null,
         driver: selected.driver,
         matchedInstanceId: selected.instanceId,
         isRoutedMatch: false,
+        activeAccountKey: nativeOption.key,
+        activeAccountLabel: nativeOption.label,
+        activeAccountDetail: nativeOption.detail,
+        isBoundAccountMatch: true,
+        isManualAccountSelection: false,
+        availableAccounts: [nativeOption, ...nonDuplicateSources],
         limits,
         primaryWindows: picked.inline,
         siblingWindows: picked.sibling,
@@ -1239,32 +1704,12 @@ export function resolveModelQuotaState(input: {
   }
 
   // 6. Hub / Magpie fallback matching this driver's own native quota pool (never bleeding zcode into Claude).
-  const driverSource = resolveUsableSourceAccount({
-    sources: input.sources,
-    driver: selected.driver,
-    activeModel: parsed?.bareModel ?? input.activeModel,
-  });
   if (driverSource) {
-    const picked = selectPrimaryUsageWindows({
-      limits: driverSource.account.usageLimits,
-      driver: driverSource.account.driver,
-      activeModel: parsed?.bareModel ?? input.activeModel,
-      maxInline: 2,
-    });
-    return {
-      kind: "subscription",
-      label: driverSource.label,
-      plan: driverSource.plan,
+    return buildSourceQuotaResolution({
+      resolved: driverSource,
       modelLabel: parsed?.bareModel ?? null,
-      driver: driverSource.account.driver,
-      matchedInstanceId: null,
-      isRoutedMatch: true,
-      sourceLabel: driverSource.sourceLabel,
-      limits: driverSource.account.usageLimits,
-      primaryWindows: picked.inline,
-      siblingWindows: picked.sibling,
-      unavailableNotice: null,
-    };
+      activeModel: activeModelForDriver,
+    });
   }
 
   // 7. Custom API endpoint with no subscription quota for this model; still surface other active hub/local subscriptions.

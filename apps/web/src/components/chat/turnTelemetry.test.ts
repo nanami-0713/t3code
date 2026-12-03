@@ -1,4 +1,5 @@
 import {
+  EnvironmentId,
   NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -29,6 +30,7 @@ import {
   lookupTurnTelemetry,
   parseModelQuotaTarget,
   resolveModelQuotaState,
+  resolveQuotaAccountScopeKey,
   selectPrimaryUsageWindows,
   sumMergedIntervalDurationMs,
   type TurnTelemetryProjectionInput,
@@ -88,6 +90,8 @@ function makeProvider(input: {
   driver: string;
   displayName?: string;
   authLabel?: string;
+  authEmail?: string;
+  authWorkspaceId?: string;
   usageLimits?: ServerProviderUsageLimits;
 }): ServerProvider {
   return {
@@ -100,6 +104,8 @@ function makeProvider(input: {
     auth: {
       status: "authenticated",
       ...(input.authLabel ? { label: input.authLabel } : {}),
+      ...(input.authEmail ? { email: input.authEmail } : {}),
+      ...(input.authWorkspaceId ? { workspaceId: input.authWorkspaceId } : {}),
     },
     models: [],
     slashCommands: [],
@@ -829,6 +835,403 @@ describe("turnTelemetry", () => {
         "gemini-argon-weekly",
       ]);
       expect(agQuota.siblingWindows.map((window) => window.id)).toEqual(["gemini-weekly"]);
+    }
+  });
+
+  it("matches bound session email across multi-account Magpie pools, avoids depleted fallback, and honors manual switching", () => {
+    const now = Date.parse("2026-12-03T05:12:00.000Z");
+    const agBoundToSecond = makeProvider({
+      instanceId: "antigravity",
+      driver: "antigravity",
+      displayName: "Antigravity",
+      authEmail: "second@example.com",
+    });
+    const agUnbound = makeProvider({
+      instanceId: "antigravity-unbound",
+      driver: "antigravity",
+      displayName: "Antigravity",
+    });
+
+    const sources: UsageLimitSourceSnapshots = [
+      {
+        id: UsageLimitSourceId.make("magpie-local"),
+        kind: "magpie",
+        label: "Magpie",
+        origin: "http://127.0.0.1:3425",
+        endpoint: "http://127.0.0.1:3425",
+        checkedAt: "2026-12-03T05:12:00.000Z",
+        accounts: [
+          {
+            id: "antigravity:first@example.com",
+            driver: ProviderDriverKind.make("antigravity"),
+            displayName: "Antigravity",
+            email: "first@example.com",
+            plan: "Google AI Pro",
+            usageLimits: {
+              checkedAt: "2026-12-03T05:12:00.000Z",
+              windows: [
+                {
+                  id: "gemini-5h",
+                  kind: "session",
+                  label: "Gemini · 5h",
+                  providerIds: ["antigravity"],
+                  usedPercent: 77.6,
+                  windowDurationMins: 300,
+                },
+                {
+                  id: "gemini-weekly",
+                  kind: "weekly",
+                  label: "Gemini · Weekly",
+                  providerIds: ["antigravity"],
+                  usedPercent: 99.3,
+                  windowDurationMins: 10_080,
+                },
+              ],
+            },
+          },
+          {
+            id: "antigravity:second@example.com",
+            driver: ProviderDriverKind.make("antigravity"),
+            displayName: "Antigravity",
+            email: "second@example.com",
+            plan: "Google AI Pro",
+            usageLimits: {
+              checkedAt: "2026-12-03T05:12:00.000Z",
+              windows: [
+                {
+                  id: "gemini-5h",
+                  kind: "session",
+                  label: "Gemini · 5h",
+                  providerIds: ["antigravity"],
+                  usedPercent: 15.1,
+                  windowDurationMins: 300,
+                },
+                {
+                  id: "gemini-weekly",
+                  kind: "weekly",
+                  label: "Gemini · Weekly",
+                  providerIds: ["antigravity"],
+                  usedPercent: 3.8,
+                  windowDurationMins: 10_080,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+
+    expect(
+      resolveQuotaAccountScopeKey({
+        environmentId: EnvironmentId.make("env-a"),
+        providerInstanceId: agBoundToSecond.instanceId,
+        providers: [agBoundToSecond],
+        activeModel: "gemini-4-neon",
+      }),
+    ).toBe("env:env-a:instance:antigravity");
+    expect(
+      resolveQuotaAccountScopeKey({
+        environmentId: EnvironmentId.make("env-b"),
+        providerInstanceId: agBoundToSecond.instanceId,
+        providers: [agBoundToSecond],
+        activeModel: "gemini-4-neon",
+      }),
+    ).toBe("env:env-b:instance:antigravity");
+
+    // 1. Bound email overrides headroom scoring: binding to depleted first@example.com selects first,
+    // whereas removing the bound email flips to healthy second@example.com.
+    const agBoundToDepletedFirst = makeProvider({
+      instanceId: "antigravity",
+      driver: "antigravity",
+      displayName: "Antigravity",
+      authEmail: "first@example.com",
+    });
+    const boundToDepleted = resolveModelQuotaState({
+      providerInstanceId: agBoundToDepletedFirst.instanceId,
+      providers: [agBoundToDepletedFirst],
+      sources,
+      activeModel: "gemini-4-neon",
+      now,
+    });
+    expect(boundToDepleted.kind).toBe("subscription");
+    if (boundToDepleted.kind === "subscription") {
+      expect(boundToDepleted.activeAccountKey).toBe("magpie-local:antigravity:first@example.com");
+      expect(boundToDepleted.isBoundAccountMatch).toBe(true);
+      expect(boundToDepleted.primaryWindows[1]?.usedPercent).toBeCloseTo(99.3, 1);
+    }
+
+    // 2. Bound email selects second@example.com automatically and exposes both accounts for switching.
+    const matched = resolveModelQuotaState({
+      providerInstanceId: agBoundToSecond.instanceId,
+      providers: [agBoundToSecond],
+      sources,
+      activeModel: "gemini-4-neon",
+      now,
+    });
+    expect(matched.kind).toBe("subscription");
+    if (matched.kind === "subscription") {
+      expect(matched.activeAccountKey).toBe("magpie-local:antigravity:second@example.com");
+      expect(matched.activeAccountLabel).toBe("second");
+      expect(matched.activeAccountDetail).toBe("second@example.com");
+      expect(matched.isBoundAccountMatch).toBe(true);
+      expect(matched.isManualAccountSelection).toBe(false);
+      expect(matched.availableAccounts?.map((acct) => [acct.label, acct.isBoundMatch])).toEqual([
+        ["second", true],
+        ["first", false],
+      ]);
+      expect(matched.primaryWindows[0]?.usedPercent).toBeCloseTo(15.1, 1);
+    }
+
+    // 3. Manual selection switches to first@example.com even when second@example.com is bound.
+    const manual = resolveModelQuotaState({
+      providerInstanceId: agBoundToSecond.instanceId,
+      providers: [agBoundToSecond],
+      sources,
+      activeModel: "gemini-4-neon",
+      preferredAccountKey: "magpie-local:antigravity:first@example.com",
+      now,
+    });
+    expect(manual.kind).toBe("subscription");
+    if (manual.kind === "subscription") {
+      expect(manual.activeAccountKey).toBe("magpie-local:antigravity:first@example.com");
+      expect(manual.activeAccountLabel).toBe("first");
+      expect(manual.isBoundAccountMatch).toBe(false);
+      expect(manual.isManualAccountSelection).toBe(true);
+      expect(manual.primaryWindows[1]?.usedPercent).toBeCloseTo(99.3, 1);
+    }
+
+    // 4. Without a bound email, fallback prefers the healthy active account over a 99%-depleted one.
+    const unbound = resolveModelQuotaState({
+      providerInstanceId: agUnbound.instanceId,
+      providers: [agUnbound],
+      sources,
+      activeModel: "gemini-4-neon",
+      now,
+    });
+    expect(unbound.kind).toBe("subscription");
+    if (unbound.kind === "subscription") {
+      expect(unbound.activeAccountKey).toBe("magpie-local:antigravity:second@example.com");
+      expect(unbound.isBoundAccountMatch).toBe(false);
+    }
+  });
+
+  it("distinguishes same-email Codex workspaces for bound matching and native-vs-source deduplication", () => {
+    const now = Date.parse("2026-12-03T05:12:00.000Z");
+    const codexPersonalNoNative = makeProvider({
+      instanceId: "codex",
+      driver: "codex",
+      displayName: "Codex",
+      authEmail: "dev@example.com",
+      authWorkspaceId: "personal",
+    });
+    const codexPersonalWithNative = makeProvider({
+      instanceId: "codex",
+      driver: "codex",
+      displayName: "Codex",
+      authEmail: "dev@example.com",
+      authWorkspaceId: "personal",
+      usageLimits: {
+        checkedAt: "2026-12-03T05:12:00.000Z",
+        windows: [
+          {
+            id: "codex-5h",
+            kind: "session",
+            label: "5h Session",
+            usedPercent: 99,
+            windowDurationMins: 300,
+          },
+        ],
+      },
+    });
+    const workspaceSources: UsageLimitSourceSnapshots = [
+      {
+        id: UsageLimitSourceId.make("hub"),
+        kind: "cliproxy",
+        label: "Hub",
+        checkedAt: "2026-12-03T05:12:00.000Z",
+        accounts: [
+          {
+            id: "codex-personal",
+            driver: ProviderDriverKind.make("codex"),
+            displayName: "Codex",
+            email: "dev@example.com",
+            workspaceId: "personal",
+            plan: "ChatGPT Plus",
+            usageLimits: {
+              checkedAt: "2026-12-03T05:12:00.000Z",
+              windows: [
+                {
+                  id: "codex-5h",
+                  kind: "session",
+                  label: "5h Session",
+                  usedPercent: 99,
+                  windowDurationMins: 300,
+                },
+              ],
+            },
+          },
+          {
+            id: "codex-team",
+            driver: ProviderDriverKind.make("codex"),
+            displayName: "Codex",
+            email: "dev@example.com",
+            workspaceId: "team",
+            plan: "ChatGPT Team",
+            usageLimits: {
+              checkedAt: "2026-12-03T05:12:00.000Z",
+              windows: [
+                {
+                  id: "codex-5h",
+                  kind: "session",
+                  label: "5h Session",
+                  usedPercent: 20,
+                  windowDurationMins: 300,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+
+    const fromSources = resolveModelQuotaState({
+      providerInstanceId: codexPersonalNoNative.instanceId,
+      providers: [codexPersonalNoNative],
+      sources: workspaceSources,
+      activeModel: "gpt-6.2-astra",
+      now,
+    });
+    expect(fromSources.kind).toBe("subscription");
+    if (fromSources.kind === "subscription") {
+      expect(fromSources.activeAccountKey).toBe("hub:codex-personal");
+      expect(fromSources.isBoundAccountMatch).toBe(true);
+      expect(
+        fromSources.availableAccounts?.map((acct) => [acct.workspaceId, acct.isBoundMatch]),
+      ).toEqual([
+        ["personal", true],
+        ["team", false],
+      ]);
+    }
+
+    const withNative = resolveModelQuotaState({
+      providerInstanceId: codexPersonalWithNative.instanceId,
+      providers: [codexPersonalWithNative],
+      sources: workspaceSources,
+      activeModel: "gpt-6.2-astra",
+      now,
+    });
+    expect(withNative.kind).toBe("subscription");
+    if (withNative.kind === "subscription") {
+      expect(withNative.activeAccountKey).toBe("native:codex");
+      expect(withNative.availableAccounts?.map((acct) => [acct.key, acct.workspaceId])).toEqual([
+        ["native:codex", "personal"],
+        ["hub:codex-team", "team"],
+      ]);
+    }
+
+    // When only a single workspace is known for an email, an unscoped source entry matches
+    // the bound session and deduplicates against native (matching shared usageLimits rules).
+    const codexOnlyTeamNoNative = makeProvider({
+      instanceId: "codex",
+      driver: "codex",
+      displayName: "Codex",
+      authEmail: "dev@example.com",
+      authWorkspaceId: "team",
+    });
+    const codexOnlyTeamWithNative = makeProvider({
+      instanceId: "codex",
+      driver: "codex",
+      displayName: "Codex",
+      authEmail: "dev@example.com",
+      authWorkspaceId: "team",
+      usageLimits: {
+        checkedAt: "2026-12-03T05:12:00.000Z",
+        windows: [
+          {
+            id: "codex-5h",
+            kind: "session",
+            label: "5h Session",
+            usedPercent: 88,
+            windowDurationMins: 300,
+          },
+        ],
+      },
+    });
+    const unscopedSources: UsageLimitSourceSnapshots = [
+      {
+        id: UsageLimitSourceId.make("magpie-local"),
+        kind: "magpie",
+        label: "Magpie",
+        checkedAt: "2026-12-03T05:12:00.000Z",
+        accounts: [
+          {
+            id: "codex:dev@example.com",
+            driver: ProviderDriverKind.make("codex"),
+            displayName: "Codex",
+            email: "dev@example.com",
+            plan: "ChatGPT Team",
+            usageLimits: {
+              checkedAt: "2026-12-03T05:12:00.000Z",
+              windows: [
+                {
+                  id: "codex-5h",
+                  kind: "session",
+                  label: "5h Session",
+                  usedPercent: 88,
+                  windowDurationMins: 300,
+                },
+              ],
+            },
+          },
+          {
+            id: "codex:other@example.com",
+            driver: ProviderDriverKind.make("codex"),
+            displayName: "Codex",
+            email: "other@example.com",
+            plan: "ChatGPT Plus",
+            usageLimits: {
+              checkedAt: "2026-12-03T05:12:00.000Z",
+              windows: [
+                {
+                  id: "codex-5h",
+                  kind: "session",
+                  label: "5h Session",
+                  usedPercent: 10,
+                  windowDurationMins: 300,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+
+    const matchedUniqueWs = resolveModelQuotaState({
+      providerInstanceId: codexOnlyTeamNoNative.instanceId,
+      providers: [codexOnlyTeamNoNative],
+      sources: unscopedSources,
+      activeModel: "gpt-6.2-astra",
+      now,
+    });
+    expect(matchedUniqueWs.kind).toBe("subscription");
+    if (matchedUniqueWs.kind === "subscription") {
+      expect(matchedUniqueWs.activeAccountKey).toBe("magpie-local:codex:dev@example.com");
+      expect(matchedUniqueWs.isBoundAccountMatch).toBe(true);
+    }
+
+    const dedupedUniqueWs = resolveModelQuotaState({
+      providerInstanceId: codexOnlyTeamWithNative.instanceId,
+      providers: [codexOnlyTeamWithNative],
+      sources: unscopedSources,
+      activeModel: "gpt-6.2-astra",
+      now,
+    });
+    expect(dedupedUniqueWs.kind).toBe("subscription");
+    if (dedupedUniqueWs.kind === "subscription") {
+      expect(dedupedUniqueWs.availableAccounts?.map((acct) => acct.key)).toEqual([
+        "native:codex",
+        "magpie-local:codex:other@example.com",
+      ]);
     }
   });
 });

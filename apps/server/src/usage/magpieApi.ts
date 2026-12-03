@@ -79,6 +79,7 @@ function mapMagpieProviderToDriver(providerId: string): ProviderDriverKind {
     case "openai":
       return ProviderDriverKind.make("codex");
     case "antigravity":
+    case "agy-cli":
       return ProviderDriverKind.make("antigravity");
     case "cursor":
       return ProviderDriverKind.make("cursor");
@@ -153,7 +154,7 @@ function formatMagpieWindowLabel(
 }
 
 function buildMagpieWindowId(providerId: string, span: MagpieQuotaSpan, suffix: string): string {
-  if (providerId === "antigravity") {
+  if (providerId === "antigravity" || providerId === "agy-cli") {
     const poolText = `${span.pool ?? ""} ${span.name}`.toLowerCase();
     if (poolText.includes("argon")) return `gemini-argon-${suffix}`;
     if (poolText.includes("carbon")) return `gemini-carbon-${suffix}`;
@@ -184,6 +185,7 @@ export function magpieQuotasToSourceAccounts(
   fallbackCheckedAt: string,
 ): ReadonlyArray<UsageLimitSourceAccount> {
   const countByProvider = new Map<string, number>();
+  const seenAccountIds = new Set<string>();
   const accounts: UsageLimitSourceAccount[] = [];
 
   for (const card of cards) {
@@ -228,11 +230,13 @@ export function magpieQuotasToSourceAccounts(
       seenIds.add(id);
 
       const resetsAt = normalizeIsoTimestamp(span.resetsAt);
+      const windowProviderIds =
+        providerId === "agy-cli" ? ["antigravity", "agy-cli"] : [providerId];
       windows.push({
         id,
         kind: meta.kind,
         label: formatMagpieWindowLabel(span.name, meta.kind, meta.windowDurationMins),
-        providerIds: [providerId],
+        providerIds: windowProviderIds,
         usedPercent: used,
         ...(resetsAt ? { resetsAt } : {}),
         ...(meta.windowDurationMins !== undefined
@@ -250,9 +254,31 @@ export function magpieQuotasToSourceAccounts(
     const displayName = card.alias?.trim() || card.name?.trim() || card.provider.trim();
     const plan = formatMagpiePlan(providerId, card.plan);
     const email = card.user?.trim().includes("@") ? card.user.trim() : undefined;
+    const identityParts: string[] = [];
+    const normalizedEmail = email?.toLowerCase();
+    const normalizedAlias = card.alias?.trim().toLowerCase() || undefined;
+    const normalizedSeat = card.seat?.trim().toLowerCase() || undefined;
+    if (normalizedEmail) identityParts.push(normalizedEmail);
+    if (normalizedAlias && !identityParts.includes(normalizedAlias)) {
+      identityParts.push(normalizedAlias);
+    }
+    if (normalizedSeat && !identityParts.includes(normalizedSeat)) {
+      identityParts.push(normalizedSeat);
+    }
+    const baseAccountId =
+      identityParts.length > 0
+        ? `${providerId}:${identityParts.join(":")}`
+        : `${providerId}:${ordinal}`;
+    let accountId = baseAccountId;
+    let duplicateAccountIndex = 2;
+    while (seenAccountIds.has(accountId)) {
+      accountId = `${baseAccountId}#${duplicateAccountIndex}`;
+      duplicateAccountIndex += 1;
+    }
+    seenAccountIds.add(accountId);
 
     accounts.push({
-      id: `${providerId}:${ordinal}`,
+      id: accountId,
       driver: mapMagpieProviderToDriver(providerId),
       ...(displayName ? { displayName } : {}),
       ...(email ? { email } : {}),

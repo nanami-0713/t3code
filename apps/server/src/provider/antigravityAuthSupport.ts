@@ -635,3 +635,93 @@ export function makeAntigravityStderrHandler(
     yield* Effect.forEach(lines, handleLine, { discard: true });
   });
 }
+
+const ANTIGRAVITY_LOG_EMAIL_PATTERNS = [
+  /OAuth:\s+authenticated successfully as\s+([^\s,;"'<>]+@[^\s,;"'<>]+)/i,
+  /applyAuthResult:\s+email=([^\s,;"'<>]+@[^\s,;"'<>]+)/i,
+] as const;
+const MAX_ANTIGRAVITY_LOG_SCAN_FILES = 5;
+const MAX_ANTIGRAVITY_LOG_READ_BYTES = 256 * 1024;
+
+export function parseAntigravityAuthenticatedEmailFromLog(content: string): string | undefined {
+  const lines = content.split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index];
+    if (!line || !line.includes("@")) continue;
+    for (const pattern of ANTIGRAVITY_LOG_EMAIL_PATTERNS) {
+      const match = line.match(pattern);
+      const email = match?.[1]?.trim();
+      if (email && email.includes("@")) {
+        return email;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Reads the latest authenticated Google account email from the profile's ACP server logs.
+ * Newer Antigravity runtimes keep OAuth tokens in the OS keyring rather than `acp_token.json`,
+ * while consistently logging the active account email on startup/re-auth.
+ */
+export const readAntigravityAuthenticatedEmail = Effect.fn(
+  "antigravityAuthSupport.readAuthenticatedEmail",
+)(function* (profileDirectory: string) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const logDirectory = path.join(path.resolve(profileDirectory), "antigravity-acp", "log");
+  const entries = yield* fs
+    .readDirectory(logDirectory)
+    .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+  const logFiles = entries
+    .filter((name) => name.startsWith("acp-server-") && name.endsWith(".log"))
+    .toSorted((left, right) => right.localeCompare(left))
+    .slice(0, MAX_ANTIGRAVITY_LOG_SCAN_FILES);
+
+  const CHUNK_BYTES = 64 * 1024;
+  const CHUNK_OVERLAP_BYTES = 512;
+  const MAX_BACKWARD_SCAN_BYTES = 16 * 1024 * 1024;
+
+  for (const fileName of logFiles) {
+    const filePath = path.join(logDirectory, fileName);
+    const email = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const info = yield* fs.stat(filePath);
+        const size = Number(info.size);
+        if (!Number.isFinite(size) || size <= 0) return undefined;
+        if (size <= MAX_ANTIGRAVITY_LOG_READ_BYTES) {
+          const content = yield* fs.readFileString(filePath);
+          return parseAntigravityAuthenticatedEmailFromLog(content);
+        }
+        const file = yield* fs.open(filePath, { flag: "r" });
+        const decoder = new TextDecoder();
+        const scanFloor = Math.max(0, size - MAX_BACKWARD_SCAN_BYTES);
+        let cursor = size;
+        let windowEnd = size;
+        while (cursor > scanFloor) {
+          const windowStart = Math.max(scanFloor, cursor - CHUNK_BYTES);
+          const length = windowEnd - windowStart;
+          if (length <= 0) break;
+          yield* file.seek(BigInt(windowStart), "start");
+          const buffer = new Uint8Array(length);
+          let bytesRead = 0;
+          while (bytesRead < length) {
+            const readCount = Number(yield* file.read(buffer.subarray(bytesRead)));
+            if (!Number.isFinite(readCount) || readCount <= 0) break;
+            bytesRead += readCount;
+          }
+          const found = parseAntigravityAuthenticatedEmailFromLog(
+            decoder.decode(buffer.subarray(0, bytesRead)),
+          );
+          if (found) return found;
+          cursor = windowStart;
+          windowEnd = Math.min(size, cursor + CHUNK_OVERLAP_BYTES);
+        }
+        return undefined;
+      }),
+    ).pipe(Effect.orElseSucceed(() => undefined));
+    if (email) return email;
+  }
+
+  return undefined;
+});
