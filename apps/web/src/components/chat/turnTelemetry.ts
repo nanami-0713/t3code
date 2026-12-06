@@ -77,15 +77,6 @@ export interface ActiveSubscriptionSummary {
   readonly windows: ReadonlyArray<ServerProviderUsageWindow>;
 }
 
-export type QuotaHealthTone = "healthy" | "warning" | "error" | "unknown";
-
-export function resolveQuotaHealthTone(remaining: number | null | undefined): QuotaHealthTone {
-  if (remaining == null || !Number.isFinite(remaining)) return "unknown";
-  if (remaining <= 10) return "error";
-  if (remaining <= 20) return "warning";
-  return "healthy";
-}
-
 export interface QuotaAccountOption {
   readonly key: string;
   readonly label: string;

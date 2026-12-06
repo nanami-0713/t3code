@@ -31,7 +31,6 @@ import {
   parseModelQuotaTarget,
   resolveModelQuotaState,
   resolveQuotaAccountScopeKey,
-  resolveQuotaHealthTone,
   selectPrimaryUsageWindows,
   sumMergedIntervalDurationMs,
   type TurnTelemetryProjectionInput,
@@ -1234,16 +1233,5 @@ describe("turnTelemetry", () => {
         "magpie-local:codex:other@example.com",
       ]);
     }
-  });
-
-  it("maps remaining quota percentages to consistent account health tones", () => {
-    expect(resolveQuotaHealthTone(100)).toBe("healthy");
-    expect(resolveQuotaHealthTone(21)).toBe("healthy");
-    expect(resolveQuotaHealthTone(20)).toBe("warning");
-    expect(resolveQuotaHealthTone(11)).toBe("warning");
-    expect(resolveQuotaHealthTone(10)).toBe("error");
-    expect(resolveQuotaHealthTone(0)).toBe("error");
-    expect(resolveQuotaHealthTone(null)).toBe("unknown");
-    expect(resolveQuotaHealthTone(Number.NaN)).toBe("unknown");
   });
 });

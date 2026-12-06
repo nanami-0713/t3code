@@ -28,26 +28,12 @@ import {
   formatShortWindowLabel,
   type ModelQuotaResolution,
   type QuotaAccountOption,
-  type QuotaHealthTone,
   resolveModelQuotaState,
   resolveQuotaAccountScopeKey,
-  resolveQuotaHealthTone,
   type TurnTelemetrySnapshot,
 } from "./turnTelemetry";
 
 type AlertTone = "error" | "warning" | null;
-
-function quotaAlertTone(remaining: number): AlertTone {
-  const health = resolveQuotaHealthTone(remaining);
-  return health === "error" || health === "warning" ? health : null;
-}
-
-const QUOTA_HEALTH_DOT_CLASS: Record<QuotaHealthTone, string> = {
-  healthy: "bg-success",
-  warning: "bg-warning",
-  error: "bg-error",
-  unknown: "bg-foreground/25",
-};
 
 const SEGMENT_SWATCH_CLASS: Record<ContextSegmentTone, string> = {
   sky: "bg-info",
@@ -571,7 +557,8 @@ function QuotaFuelInstrument({
   readonly now: number;
 }) {
   const metrics = deriveQuotaWindowMetrics(window, now);
-  const tone = quotaAlertTone(metrics.remaining);
+  const tone: AlertTone =
+    metrics.remaining <= 10 ? "error" : metrics.remaining <= 20 ? "warning" : null;
   const isFastBurn =
     metrics.pace === "ahead" || (metrics.headroomDelta !== null && metrics.headroomDelta <= -10);
   const isUnderPace =
@@ -665,7 +652,7 @@ function SiblingQuotaRow({
 }) {
   const left = remainingPercent(window);
   const metrics = deriveQuotaWindowMetrics(window, now);
-  const tone = quotaAlertTone(left);
+  const tone: AlertTone = left <= 10 ? "error" : left <= 20 ? "warning" : null;
   return (
     <div className="grid grid-cols-[minmax(4.5rem,1fr)_4rem_2.25rem] items-center gap-2 text-2xs tabular-nums">
       <span className="truncate text-muted-foreground">{window.label}</span>
@@ -780,13 +767,12 @@ function QuotaAccountSwitcher({
       {accounts.map((account) => {
         const isActive = account.key === activeAccountKey;
         const remaining = account.primaryRemaining;
-        const healthTone = resolveQuotaHealthTone(remaining);
         const remainingTone =
-          healthTone === "unknown"
+          remaining === null
             ? "text-muted-foreground/70"
-            : healthTone === "error"
+            : remaining <= 10
               ? "text-error-foreground"
-              : healthTone === "warning"
+              : remaining <= 20
                 ? "text-warning-foreground"
                 : isActive
                   ? "text-foreground/85"
@@ -820,7 +806,14 @@ function QuotaAccountSwitcher({
             >
               <span
                 aria-hidden
-                className={cn("size-1.5 shrink-0 rounded-full", QUOTA_HEALTH_DOT_CLASS[healthTone])}
+                className={cn(
+                  "size-1.5 shrink-0 rounded-full",
+                  account.isBoundMatch
+                    ? "bg-success"
+                    : isActive
+                      ? "bg-foreground/60"
+                      : "bg-foreground/25",
+                )}
               />
               <span className="max-w-36 truncate">{account.label}</span>
               {remaining !== null ? (
@@ -904,13 +897,6 @@ export function ModelQuotaDetailCard({
     (availableAccounts.length > 1 ||
       (Boolean(quota.isManualAccountSelection) && availableAccounts.length > 0));
   const headerPlan = hasAccountSwitcher ? (quota.activeAccountPlan ?? quota.plan) : quota.plan;
-  const activeAccount =
-    availableAccounts.find((account) => account.key === quota.activeAccountKey) ?? null;
-  const activeDotRemaining =
-    activeAccount?.primaryRemaining ??
-    (quota.primaryWindows.length > 0
-      ? quota.primaryWindows.reduce((min, window) => Math.min(min, remainingPercent(window)), 100)
-      : null);
 
   return (
     <div className="flex flex-col gap-2.5 py-0.5">
@@ -947,14 +933,8 @@ export function ModelQuotaDetailCard({
         />
       ) : quota.activeAccountDetail ? (
         <div className="flex items-center gap-1.5 text-2xs text-muted-foreground/80">
-          {quota.isBoundAccountMatch || activeDotRemaining !== null ? (
-            <span
-              aria-hidden
-              className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                QUOTA_HEALTH_DOT_CLASS[resolveQuotaHealthTone(activeDotRemaining)],
-              )}
-            />
+          {quota.isBoundAccountMatch ? (
+            <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-success" />
           ) : null}
           <span className="truncate font-mono">{quota.activeAccountDetail}</span>
         </div>
@@ -1098,7 +1078,8 @@ function SubscriptionQuotaControl({
         ) : (
           inlineWindows.map((window, index) => {
             const metrics = deriveQuotaWindowMetrics(window, now);
-            const tone = quotaAlertTone(metrics.remaining);
+            const tone: AlertTone =
+              metrics.remaining <= 10 ? "error" : metrics.remaining <= 20 ? "warning" : null;
             const paceTone =
               metrics.pace === "ahead" ||
               (metrics.headroomDelta !== null && metrics.headroomDelta <= -10)
