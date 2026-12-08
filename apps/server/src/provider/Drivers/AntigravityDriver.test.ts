@@ -15,6 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { HttpClient } from "effect/http";
 
@@ -82,6 +83,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       /** `data` of the agent's "Internal error" response to `session/new`. */
       readonly newSessionErrorData?: unknown;
       readonly initialMode?: string;
+      readonly usageStdout?: string;
+      readonly usageExitCode?: number;
     } = {},
   ) {
     const directory = path.join(root, name);
@@ -90,10 +93,25 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     yield* fs.makeDirectory(directory, { recursive: true });
     const authorizationUrl =
       "https://accounts.google.com/o/oauth2/v2/auth?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A51234%2F&state=fixture-state";
+    const usageScript =
+      options.usageStdout !== undefined
+        ? [
+            `printf '%s\\n' ${shellQuote(options.usageStdout)}`,
+            `exit ${options.usageExitCode ?? 0}`,
+          ]
+        : [
+            `printf '%s\\n' 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.' >&2`,
+            "exit 1",
+          ];
     yield* fs.writeFileString(
       executablePath,
       [
         "#!/bin/sh",
+        'for arg in "$@"; do',
+        '  if [ "$arg" = "usage" ]; then',
+        ...usageScript.map((line) => `    ${line}`),
+        "  fi",
+        "done",
         ...(options.loginRequired
           ? [`printf '%s\\n' ${shellQuote(ANTIGRAVITY_AUTH_STDOUT_PREFIX + authorizationUrl)}`]
           : []),
@@ -426,7 +444,7 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
             modelSelection,
             runtimePolicy: cliPolicy,
           });
-          expect(h.launches.at(-1)?.args).toEqual([
+          expect(h.launches.filter((launch) => launch.args[0] === "acp").at(-1)?.args).toEqual([
             "acp",
             "--gemini-dir",
             h.profileDirectory,
@@ -577,6 +595,70 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         );
         expect(yield* fs.exists(directories.runtimeTemp)).toBe(false);
         expect(yield* fs.exists(legacyRoot)).toBe(false);
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "publishes usage limits from agy CLI when acp_token.json is absent",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const usagePayload = JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            name: "usage",
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    {
+                      id: "gemini-5h",
+                      name: "Five Hour Limit Remaining",
+                      description: "Active 5-hour quota window.",
+                      window: "5h",
+                      remaining_fraction: 0.75,
+                      reset_time: "2026-12-08T07:15:06Z",
+                    },
+                  ],
+                },
+                {
+                  name: "Claude and GPT models",
+                  buckets: [
+                    {
+                      id: "3p-5h",
+                      name: "Five Hour Limit Remaining",
+                      window: "5h",
+                      remaining_fraction: 1,
+                      reset_time: "1970-01-01T00:00:00Z",
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        });
+        h.controls.selected = {
+          ...(yield* h.makeExecutable("runtime cli usage", { usageStdout: usagePayload })),
+          harnessPath: null,
+        };
+        yield* h.fs.makeDirectory(h.path.join(h.profileDirectory, "antigravity-acp"), {
+          recursive: true,
+        });
+        const nextLimits = yield* Stream.toPull(
+          h.instance.snapshot.streamChanges.pipe(
+            Stream.filter((snapshot) => (snapshot.usageLimits?.windows.length ?? 0) > 0),
+          ),
+        );
+        yield* h.instance.snapshot.refresh;
+        const refreshedLimits = (yield* h.instance.snapshot.getSnapshot).usageLimits;
+        const limits =
+          refreshedLimits && refreshedLimits.windows.length > 0
+            ? refreshedLimits
+            : (yield* nextLimits)[0]?.usageLimits;
+        expect(limits?.unavailable).toBeUndefined();
+        expect(limits?.windows.some((window) => window.id === "gemini-5h")).toBe(true);
+        yield* h.assertClosed;
       }),
   );
 });

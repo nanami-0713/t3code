@@ -428,6 +428,14 @@ export const AntigravityDriver: ProviderDriver<
     const usage = yield* makeAntigravityUsageProbe({
       profileDirectory,
       authMethod: auth.authMethod,
+      cli: {
+        resolveExecutable: installation
+          .resolve(settings.binaryPath, processEnvironment)
+          .pipe(Effect.orElseSucceed(() => null)),
+        spawner,
+        baseEnv: processEnvironment,
+        tempDirectory: directories.runtimeTemp,
+      },
     }).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, path),

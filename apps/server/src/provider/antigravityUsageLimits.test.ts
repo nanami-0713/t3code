@@ -4,10 +4,16 @@ import * as Layer from "effect/Layer";
 import { describe, expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Sink from "effect/Sink";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 
 import { makeAntigravityUsageProbe } from "./antigravityUsageLimits.ts";
@@ -65,13 +71,32 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
     userId?: string;
     userInfoAt?: number;
     missingToken?: boolean;
+    missingAcpDirectory?: boolean;
+    failTempRemove?: boolean;
     authMethod?: "oauth-personal" | "oauth-business" | "gemini-api-key";
+    cli?: {
+      readonly resolveExecutable?: Effect.Effect<{
+        readonly executablePath: string;
+        readonly harnessPath: string | null;
+      } | null>;
+      readonly baseEnv?: NodeJS.ProcessEnv;
+      readonly spawnError?: PlatformError.PlatformError;
+      readonly spawn?: (command: ChildProcess.StandardCommand) => {
+        readonly stdout?: string;
+        readonly stderr?: string;
+        readonly code?: number;
+        readonly started?: Deferred.Deferred<void>;
+        readonly exitDelay?: Effect.Effect<void>;
+      };
+    };
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const profileDirectory = yield* fs.makeTempDirectoryScoped();
-  yield* fs.makeDirectory(path.join(profileDirectory, "antigravity-acp"));
+  if (!options.missingAcpDirectory) {
+    yield* fs.makeDirectory(path.join(profileDirectory, "antigravity-acp"));
+  }
   const tokenPath = path.join(profileDirectory, "antigravity-acp", "acp_token.json");
   const writeToken = (refreshToken: string) =>
     fs.writeFileString(
@@ -84,6 +109,47 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
       }),
     );
   if (!options.missingToken) yield* writeToken(options.refreshToken ?? "refresh-a");
+  const cliCommands: Array<ChildProcess.StandardCommand> = [];
+  const cliTempDirectory = path.join(profileDirectory, "runtime-temp");
+  const cliSpawner = ChildProcessSpawner.make((command) =>
+    Effect.gen(function* () {
+      if (command._tag !== "StandardCommand") {
+        return yield* Effect.die("Unexpected process pipeline.");
+      }
+      cliCommands.push(command);
+      if (options.cli?.spawnError) {
+        return yield* options.cli.spawnError;
+      }
+      const outcome = options.cli?.spawn
+        ? options.cli.spawn(command)
+        : { stdout: "", stderr: "", code: 1 };
+      const killed = yield* Deferred.make<void>();
+      if (outcome.started) {
+        yield* Deferred.succeed(outcome.started, undefined);
+      }
+      return ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: outcome.exitDelay
+          ? Effect.raceFirst(outcome.exitDelay, Deferred.await(killed)).pipe(
+              Effect.as(ChildProcessSpawner.ExitCode(outcome.code ?? 0)),
+            )
+          : Effect.succeed(ChildProcessSpawner.ExitCode(outcome.code ?? 0)),
+        isRunning: Effect.succeed(false),
+        kill: () => Deferred.succeed(killed, undefined).pipe(Effect.asVoid),
+        unref: Effect.succeed(Effect.void),
+        stdin: Sink.drain,
+        stdout: outcome.exitDelay
+          ? Stream.empty
+          : Stream.encodeText(Stream.make(outcome.stdout ?? "")),
+        stderr: outcome.exitDelay
+          ? Stream.empty
+          : Stream.encodeText(Stream.make(outcome.stderr ?? "")),
+        all: Stream.empty,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.empty,
+      });
+    }),
+  );
   const requests: Array<{ url: string; body: string }> = [];
   const http = HttpClient.make((request, url, _signal, fiber) =>
     Effect.sync(() => {
@@ -129,11 +195,52 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
       ),
     ),
   );
+  const baseFs = yield* FileSystem.FileSystem;
+  const wrappedFs = options.failTempRemove
+    ? FileSystem.FileSystem.of({
+        ...baseFs,
+        remove: (target, removeOptions) =>
+          target.includes("t3-agy-usage-")
+            ? Effect.fail(
+                PlatformError.systemError({
+                  _tag: "PermissionDenied",
+                  module: "FileSystem",
+                  method: "remove",
+                  pathOrDescriptor: target,
+                  description: "EPERM: handle still open",
+                }),
+              )
+            : baseFs.remove(target, removeOptions),
+      })
+    : baseFs;
   const usage = yield* makeAntigravityUsageProbe({
     profileDirectory,
     authMethod: options.authMethod ?? "oauth-personal",
-  }).pipe(Effect.provideService(HttpClient.HttpClient, http));
-  return { ...usage, requests, writeToken, tokenPath };
+    ...(options.cli
+      ? {
+          cli: {
+            resolveExecutable:
+              options.cli.resolveExecutable ??
+              Effect.succeed({ executablePath: "/usr/local/bin/agy", harnessPath: null }),
+            spawner: cliSpawner,
+            baseEnv: options.cli.baseEnv ?? { PATH: "/usr/local/bin" },
+            tempDirectory: cliTempDirectory,
+          },
+        }
+      : {}),
+  }).pipe(
+    Effect.provideService(HttpClient.HttpClient, http),
+    Effect.provideService(FileSystem.FileSystem, wrappedFs),
+  );
+  return {
+    ...usage,
+    requests,
+    writeToken,
+    tokenPath,
+    profileDirectory,
+    cliCommands,
+    cliTempDirectory,
+  };
 });
 
 describe("Antigravity subscription limits", () => {
@@ -662,5 +769,297 @@ describe("Antigravity subscription limits", () => {
         expect(requests).toEqual([]);
       }
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "reads Antigravity quota from `agy usage` when keyring auth leaves no acp_token.json",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(
+          DateTime.toEpochMillis(DateTime.makeUnsafe("2026-12-08T06:00:00Z")),
+        );
+        const payload = JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            name: "usage",
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    {
+                      id: "gemini-weekly",
+                      name: "Weekly Limit Remaining",
+                      description: "You have used some of your weekly limit.",
+                      window: "weekly",
+                      remaining_fraction: 0.46,
+                      reset_time: "2026-12-14T03:54:34Z",
+                    },
+                    {
+                      id: "gemini-5h",
+                      name: "Five Hour Limit Remaining",
+                      description: "You have used some of your 5-hour limit.",
+                      window: "5h",
+                      remaining_fraction: 0.22,
+                      reset_time: "2026-12-08T07:15:06Z",
+                    },
+                  ],
+                },
+                {
+                  name: "Claude and GPT models",
+                  buckets: [
+                    {
+                      id: "3p-weekly",
+                      name: "Weekly Limit Remaining",
+                      window: "weekly",
+                      remaining_fraction: 1,
+                      reset_time: "1970-01-01T00:00:00Z",
+                    },
+                    {
+                      id: "3p-5h",
+                      name: "Five Hour Limit Remaining",
+                      window: "5h",
+                      remaining_fraction: 1,
+                      reset_time: "1970-01-01T00:00:00Z",
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        });
+        const { probe, requests, profileDirectory, cliCommands, cliTempDirectory } = yield* fixture(
+          {
+            missingToken: true,
+            cli: {
+              baseEnv: {
+                PATH: "/usr/local/bin",
+                HOME: "/Users/example",
+                GEMINI_API_KEY: "must-strip",
+                google_api_key: "must-strip-lower",
+                CLOUDSDK_CORE_PROJECT: "must-strip-cloudsdk",
+                ANTIGRAVITY_HARNESS_PATH: "/wrong/harness",
+                BROWSER: "open",
+              },
+              spawn: () => ({
+                stdout: `I1208 06:00:00.000 1 server.go:1] diagnostic line\n${payload}\n`,
+                stderr: "",
+                code: 0,
+              }),
+            },
+          },
+        );
+
+        const limits = yield* probe;
+        expect(requests).toEqual([]);
+        expect(limits.unavailable).toBeUndefined();
+        const byId = new Map(limits.windows.map((window) => [window.id, window]));
+        expect(byId.get("gemini-5h")).toMatchObject({
+          id: "gemini-5h",
+          kind: "session",
+          label: "Gemini · 5-hour",
+          windowDurationMins: 300,
+          resetsAt: "2026-12-08T07:15:06.000Z",
+        });
+        expect(byId.get("gemini-5h")?.usedPercent).toBeCloseTo(78);
+        expect(byId.get("gemini-weekly")?.usedPercent).toBeCloseTo(54);
+        expect(byId.get("gemini-weekly")?.resetsAt).toBe("2026-12-14T03:54:34.000Z");
+        expect(byId.get("3p-5h")).toEqual({
+          id: "3p-5h",
+          kind: "session",
+          label: "Claude & GPT (shared) · 5-hour",
+          usedPercent: 0,
+          windowDurationMins: 300,
+        });
+        expect(byId.get("3p-weekly")).toEqual({
+          id: "3p-weekly",
+          kind: "weekly",
+          label: "Claude & GPT (shared) · Weekly",
+          usedPercent: 0,
+          windowDurationMins: 10080,
+        });
+
+        expect(cliCommands).toHaveLength(1);
+        const launched = cliCommands[0]!;
+        expect(launched.command).toBe("/usr/local/bin/agy");
+        expect(launched.args.slice(0, 5)).toEqual([
+          "--gemini_dir",
+          profileDirectory,
+          "--app_data_dir",
+          "antigravity-acp",
+          "--log-file",
+        ]);
+        expect(launched.args.slice(6)).toEqual(["usage", "--output-format", "json"]);
+        expect(launched.options.extendEnv).toBe(false);
+        expect(launched.options.stdin).toBe("ignore");
+        expect(launched.options.env).toMatchObject({
+          PATH: "/usr/local/bin",
+          HOME: "/Users/example",
+          GEMINI_HOME: profileDirectory,
+          AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+          MISE_OFFLINE: "1",
+          BROWSER: "",
+          CI: "1",
+        });
+        expect(launched.options.env?.GEMINI_API_KEY).toBeUndefined();
+        expect(launched.options.env?.google_api_key).toBeUndefined();
+        expect(launched.options.env?.CLOUDSDK_CORE_PROJECT).toBeUndefined();
+        expect(launched.options.env?.ANTIGRAVITY_HARNESS_PATH).toBeUndefined();
+        expect(launched.options.env?.AGY_ACP_FORCE_FILE_STORAGE).toBeUndefined();
+        const remainingTempEntries = yield* (yield* FileSystem.FileSystem).readDirectory(
+          cliTempDirectory,
+        );
+        expect(remainingTempEntries).toEqual([]);
+
+        const lockedCleanup = yield* fixture({
+          missingToken: true,
+          failTempRemove: true,
+          cli: {
+            spawn: () => ({ stdout: payload, stderr: "", code: 0 }),
+          },
+        });
+        expect((yield* lockedCleanup.probe).windows.length).toBe(4);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "skips CLI quota probes for legacy harness installs, uninitialized profiles, or existing tokens",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* fixture({
+          missingToken: true,
+          cli: {
+            resolveExecutable: Effect.succeed({
+              executablePath: "/release/agy_acp_server.par",
+              harnessPath: "/release/localharness_external",
+            }),
+          },
+        });
+        expect((yield* harness.probe).unavailable?.reason).toBe("unsupported");
+        expect(harness.cliCommands).toEqual([]);
+
+        const missingInstall = yield* fixture({
+          missingToken: true,
+          cli: {
+            resolveExecutable: Effect.succeed(null),
+          },
+        });
+        expect((yield* missingInstall.probe).unavailable?.reason).toBe("unsupported");
+        expect(missingInstall.cliCommands).toEqual([]);
+
+        const uninitialized = yield* fixture({
+          missingToken: true,
+          missingAcpDirectory: true,
+          cli: {},
+        });
+        expect((yield* uninitialized.probe).unavailable?.reason).toBe("unsupported");
+        expect(uninitialized.cliCommands).toEqual([]);
+
+        const fileToken = yield* fixture({
+          missingToken: false,
+          cli: {},
+        });
+        expect((yield* fileToken.probe).windows.length).toBeGreaterThan(0);
+        expect(fileToken.cliCommands).toEqual([]);
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "maps CLI sign-in errors to unsupported and sanitizes CLI probe failures and timeouts",
+    () =>
+      Effect.gen(function* () {
+        const signedOut = yield* fixture({
+          missingToken: true,
+          cli: {
+            spawn: () => ({
+              stdout: "",
+              stderr:
+                "Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.",
+              code: 1,
+            }),
+          },
+        });
+        const signedOutLimits = yield* signedOut.probe;
+        expect(signedOutLimits.unavailable).toEqual({
+          reason: "unsupported",
+          message: "Sign in with Google to see Antigravity limits.",
+        });
+
+        const failed = yield* fixture({
+          missingToken: true,
+          cli: {
+            spawn: () => ({
+              stdout: "",
+              stderr: "secret-token-leak proxy error",
+              code: 1,
+            }),
+          },
+        });
+        const failedLimits = yield* failed.probe;
+        expect(failedLimits.unavailable?.reason).toBe("probeFailed");
+        expect(JSON.stringify(failedLimits)).not.toContain("secret-token-leak");
+
+        const errorEnvelope = yield* fixture({
+          missingToken: true,
+          cli: {
+            spawn: () => ({
+              stdout: JSON.stringify({ status: "ERROR", error: "backend unavailable" }),
+              stderr: "",
+              code: 0,
+            }),
+          },
+        });
+        expect((yield* errorEnvelope.probe).unavailable?.reason).toBe("probeFailed");
+
+        const emptyBuckets = yield* fixture({
+          missingToken: true,
+          cli: {
+            spawn: () => ({
+              stdout: JSON.stringify({
+                status: "SUCCESS",
+                command: { name: "usage", data: { groups: [{ name: "Gemini", buckets: [] }] } },
+              }),
+              stderr: "",
+              code: 0,
+            }),
+          },
+        });
+        expect((yield* emptyBuckets.probe).unavailable).toEqual({
+          reason: "probeFailed",
+          message: "Antigravity did not return usable quota information.",
+        });
+
+        const missingBinary = yield* fixture({
+          missingToken: true,
+          cli: {
+            spawnError: PlatformError.systemError({
+              _tag: "NotFound",
+              module: "ChildProcessSpawner",
+              method: "spawn",
+              pathOrDescriptor: "/usr/local/bin/agy",
+              description: "ENOENT",
+            }),
+          },
+        });
+        expect((yield* missingBinary.probe).unavailable?.reason).toBe("unsupported");
+
+        const started = yield* Deferred.make<void>();
+        const hung = yield* fixture({
+          missingToken: true,
+          cli: {
+            spawn: () => ({
+              started,
+              exitDelay: Effect.never,
+            }),
+          },
+        });
+        const fiber = yield* hung.probe.pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        yield* TestClock.adjust("19 seconds");
+        expect(fiber.pollUnsafe()).toBeUndefined();
+        yield* TestClock.adjust("1 second");
+        const timedOutLimits = yield* Fiber.join(fiber);
+        expect(timedOutLimits.unavailable?.reason).toBe("probeFailed");
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });

@@ -1,5 +1,10 @@
-import type { AntigravitySettings, ServerProviderUsageWindow } from "@t3tools/contracts";
+import type {
+  AntigravitySettings,
+  ServerProviderUsageLimits,
+  ServerProviderUsageWindow,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -7,13 +12,22 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import {
+  isCommandMissingCause,
+  providerProbeEnvironment,
+  spawnAndCollect,
+} from "@t3tools/provider-core/server/snapshotProbe";
 import {
   makeUnavailableUsageLimits,
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
+import type { AntigravityExecutable } from "./AntigravityInstallation.ts";
+import { ANTIGRAVITY_REMOVED_ENVIRONMENT_KEYS } from "./antigravityAuthSupport.ts";
 
 export function antigravityUserAgent(platform: NodeJS.Platform, architecture: NodeJS.Architecture) {
   return `antigravity/hub/2.24.0 (aidev_client; os_type=${platform}; arch=${architecture}; cl=963137146)`;
@@ -78,14 +92,58 @@ const Models = Schema.Struct({
 });
 
 const decodeTokenFile = Schema.decodeEffect(Schema.fromJsonString(TokenFile));
+// agy usage starts a short-lived language server for quota RPCs.
+const CLI_PROBE_TIMEOUT = "20 seconds" as const;
+const CLI_SIGN_IN_REQUIRED_PATTERN =
+  /\b(?:please sign in|not logged in(?:to antigravity)?|launch the cli without arguments to sign in|authentication required)\b/i;
+const CLI_REMOVED_ENV_KEYS = new Set([
+  ...ANTIGRAVITY_REMOVED_ENVIRONMENT_KEYS,
+  "ANTIGRAVITY_APP_DATA_DIR",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+]);
+const CliBucket = Schema.Struct({
+  id: Schema.NonEmptyString,
+  window: Schema.optional(Schema.String),
+  name: Schema.optional(Schema.String),
+  description: Schema.optional(Schema.String),
+  remaining_fraction: Schema.optional(Schema.Number),
+  reset_time: Schema.optional(Schema.String),
+  disabled: Schema.optional(Schema.Boolean),
+});
+const CliGroup = Schema.Struct({
+  name: Schema.optional(Schema.String),
+  displayName: Schema.optional(Schema.String),
+  buckets: Schema.optional(Schema.Array(CliBucket)),
+});
+const CliSummaryData = Schema.Struct({
+  groups: Schema.optional(Schema.Array(CliGroup)),
+  buckets: Schema.optional(Schema.Array(CliBucket)),
+});
+const CliUsageEnvelope = Schema.Struct({
+  status: Schema.optional(Schema.String),
+  command: Schema.optional(
+    Schema.Struct({
+      name: Schema.optional(Schema.String),
+      data: Schema.optional(CliSummaryData),
+    }),
+  ),
+});
+
 const decodeTokenResponse = Schema.decodeUnknownEffect(TokenResponse);
 const decodeUserInfo = Schema.decodeUnknownEffect(UserInfo);
 const decodeSummary = Schema.decodeUnknownEffect(Summary);
 const decodeModels = Schema.decodeUnknownEffect(Models);
+const decodeUnknownJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const decodeCliUsageEnvelope = Schema.decodeUnknownOption(CliUsageEnvelope);
 
 function iso(value: string | undefined): string | undefined {
   const parsed = value ? DateTime.make(value) : Option.none();
-  return Option.isSome(parsed) ? DateTime.formatIso(parsed.value) : undefined;
+  // agy CLI uses Unix epoch zero as a placeholder reset timestamp on unused shared pools.
+  return Option.isSome(parsed) && DateTime.toEpochMillis(parsed.value) > 0
+    ? DateTime.formatIso(parsed.value)
+    : undefined;
 }
 
 function quotaWindow(
@@ -207,9 +265,135 @@ function modelWindows(models: typeof Models.Type) {
   return [...windows.values()];
 }
 
+function mapCliBucket(bucket: typeof CliBucket.Type): typeof Bucket.Type {
+  return {
+    bucketId: bucket.id,
+    ...(bucket.window !== undefined ? { window: bucket.window } : {}),
+    ...(bucket.name !== undefined ? { displayName: bucket.name } : {}),
+    ...(bucket.description !== undefined ? { description: bucket.description } : {}),
+    ...(bucket.remaining_fraction !== undefined
+      ? { remainingFraction: bucket.remaining_fraction }
+      : {}),
+    ...(bucket.reset_time !== undefined ? { resetTime: bucket.reset_time } : {}),
+    ...(bucket.disabled !== undefined ? { disabled: bucket.disabled } : {}),
+  };
+}
+
+function mapCliSummaryData(data: typeof CliSummaryData.Type): typeof Summary.Type {
+  return {
+    ...(data.groups !== undefined
+      ? {
+          groups: data.groups.map((group) => ({
+            ...((group.displayName ?? group.name)
+              ? { displayName: group.displayName ?? group.name }
+              : {}),
+            ...(group.buckets !== undefined ? { buckets: group.buckets.map(mapCliBucket) } : {}),
+          })),
+        }
+      : {}),
+    ...(data.buckets !== undefined ? { buckets: data.buckets.map(mapCliBucket) } : {}),
+  };
+}
+
+function parseCliJsonPayload(stdout: string): Option.Option<unknown> {
+  const trimmed = stdout.trim();
+  if (trimmed.length === 0) return Option.none();
+  const direct = decodeUnknownJson(trimmed);
+  if (Option.isSome(direct)) return direct;
+  const lines = trimmed.split(/\r?\n/u);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const candidate = lines[index]!.trim();
+    if (!candidate.startsWith("{")) continue;
+    const decoded = decodeUnknownJson(candidate);
+    if (Option.isSome(decoded)) return decoded;
+  }
+  return Option.none();
+}
+
+function buildCliUsageEnvironment(input: {
+  readonly baseEnv: NodeJS.ProcessEnv;
+  readonly profileDirectory: string;
+  readonly tempDirectory: string;
+  readonly platform: NodeJS.Platform;
+}): NodeJS.ProcessEnv {
+  const filtered: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(input.baseEnv)) {
+    if (value === undefined || CLI_REMOVED_ENV_KEYS.has(key.toUpperCase())) continue;
+    filtered[key] = value;
+  }
+  return {
+    ...providerProbeEnvironment(filtered),
+    GEMINI_HOME: input.profileDirectory,
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    BROWSER: "",
+    CI: "1",
+    ...(input.platform === "win32"
+      ? { TEMP: input.tempDirectory, TMP: input.tempDirectory }
+      : { TMPDIR: input.tempDirectory }),
+  };
+}
+
+function interpretCliUsageResult(input: {
+  readonly result: { readonly stdout: string; readonly stderr: string; readonly code: number };
+  readonly requestedAt: number;
+  readonly checkedAt: string;
+}): ServerProviderUsageLimits {
+  const combinedOutput = `${input.result.stdout}\n${input.result.stderr}`;
+  const jsonPayload = parseCliJsonPayload(input.result.stdout);
+  const envelope = Option.getOrUndefined(Option.flatMap(jsonPayload, decodeCliUsageEnvelope));
+
+  if (
+    input.result.code !== 0 ||
+    (envelope?.status !== undefined && envelope.status !== "SUCCESS")
+  ) {
+    if (CLI_SIGN_IN_REQUIRED_PATTERN.test(combinedOutput)) {
+      return makeUnavailableUsageLimits({
+        checkedAt: input.checkedAt,
+        reason: "unsupported",
+        message: "Sign in with Google to see Antigravity limits.",
+      });
+    }
+    return makeUnavailableUsageLimits({
+      checkedAt: input.checkedAt,
+      reason: "probeFailed",
+      message: "Could not read Antigravity limits. Refresh provider status to retry.",
+    });
+  }
+
+  const rawData = envelope?.command?.data;
+  if (!rawData || (rawData.groups === undefined && rawData.buckets === undefined)) {
+    return makeUnavailableUsageLimits({
+      checkedAt: input.checkedAt,
+      reason: "probeFailed",
+      message: "Could not read Antigravity limits. Refresh provider status to retry.",
+    });
+  }
+
+  const windows = summaryWindows(mapCliSummaryData(rawData), input.requestedAt);
+  if (windows.length === 0) {
+    return makeUnavailableUsageLimits({
+      checkedAt: input.checkedAt,
+      reason: "probeFailed",
+      message: "Antigravity did not return usable quota information.",
+    });
+  }
+  return makeUsageLimits({ checkedAt: input.checkedAt, windows });
+}
+
+interface AntigravityCliUsageInput {
+  readonly resolveExecutable: Effect.Effect<Pick<
+    AntigravityExecutable,
+    "executablePath" | "harnessPath"
+  > | null>;
+  readonly spawner: ChildProcessSpawner.ChildProcessSpawner["Service"];
+  readonly baseEnv: NodeJS.ProcessEnv;
+  readonly tempDirectory?: string;
+}
+
 export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(function* (input: {
   readonly profileDirectory: string;
   readonly authMethod: AntigravitySettings["authMethod"];
+  readonly cli?: AntigravityCliUsageInput;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -230,6 +414,106 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       Effect.flatMap((response) => response.json),
       Effect.timeout("10 seconds"),
     );
+  const readCliUsageLimits = Effect.fn("AntigravityUsageProbe.readCliUsageLimits")(function* (
+    checkedAt: string,
+  ) {
+    const cli = input.cli;
+    const acpDirectory = path.join(input.profileDirectory, "antigravity-acp");
+    if (!cli || !(yield* fs.exists(acpDirectory))) {
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: "Sign in with Google to see Antigravity limits.",
+      });
+    }
+    const executable = yield* cli.resolveExecutable;
+    // Only standalone agy CLI supports `usage`; `.par` bundles are ACP-only and slow to unpack.
+    if (!executable || executable.harnessPath !== null) {
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "unsupported",
+        message: "Sign in with Google to see Antigravity limits.",
+      });
+    }
+    if (cli.tempDirectory) {
+      yield* fs.makeDirectory(cli.tempDirectory, { recursive: true });
+    }
+    const runDir = yield* Effect.acquireRelease(
+      fs.makeTempDirectory({
+        ...(cli.tempDirectory ? { directory: cli.tempDirectory } : {}),
+        prefix: "t3-agy-usage-",
+      }),
+      // Windows can hold cli.log briefly after kill; AntigravityDriver sweeps leftovers on startup.
+      (directory) =>
+        fs
+          .remove(directory, { recursive: true, force: true })
+          .pipe(
+            Effect.catch(() =>
+              Effect.logWarning("Could not remove an Antigravity usage temp directory."),
+            ),
+          ),
+    );
+    const env = buildCliUsageEnvironment({
+      baseEnv: cli.baseEnv,
+      profileDirectory: input.profileDirectory,
+      tempDirectory: runDir,
+      platform,
+    });
+    const args = [
+      "--gemini_dir",
+      input.profileDirectory,
+      "--app_data_dir",
+      "antigravity-acp",
+      "--log-file",
+      path.join(runDir, "cli.log"),
+      "usage",
+      "--output-format",
+      "json",
+    ];
+    const spawnCommand = yield* resolveSpawnCommand(executable.executablePath, args, {
+      env,
+      extendEnv: false,
+    });
+    const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+      cwd: runDir,
+      env,
+      extendEnv: false,
+      shell: spawnCommand.shell,
+      stdin: "ignore",
+    });
+    const resultOpt = yield* spawnAndCollect(executable.executablePath, command).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, cli.spawner),
+      Effect.timeoutOption(CLI_PROBE_TIMEOUT),
+      Effect.result,
+    );
+    if (Result.isFailure(resultOpt)) {
+      return isCommandMissingCause(resultOpt.failure)
+        ? makeUnavailableUsageLimits({
+            checkedAt,
+            reason: "unsupported",
+            message: "Sign in with Google to see Antigravity limits.",
+          })
+        : makeUnavailableUsageLimits({
+            checkedAt,
+            reason: "probeFailed",
+            message: "Could not read Antigravity limits. Refresh provider status to retry.",
+          });
+    }
+    if (Option.isNone(resultOpt.success)) {
+      return makeUnavailableUsageLimits({
+        checkedAt,
+        reason: "probeFailed",
+        message: "Could not read Antigravity limits. Refresh provider status to retry.",
+      });
+    }
+    const requestedAt = yield* Clock.currentTimeMillis;
+    return interpretCliUsageResult({
+      result: resultOpt.success.value,
+      requestedAt,
+      checkedAt,
+    });
+  }, Effect.scoped);
+
   const read = Effect.gen(function* () {
     const startedGeneration = generation;
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
@@ -238,11 +522,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     }
     if (!(yield* fs.exists(tokenPath))) {
       cached = undefined;
-      return makeUnavailableUsageLimits({
-        checkedAt,
-        reason: "unsupported",
-        message: "Sign in with Google to see Antigravity limits.",
-      });
+      return yield* readCliUsageLimits(checkedAt);
     }
     const token = yield* fs.readFileString(tokenPath).pipe(Effect.flatMap(decodeTokenFile));
     const fingerprint = yield* sha256(
