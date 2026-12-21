@@ -340,6 +340,43 @@ describe("ssh tunnel scripts", () => {
     },
   );
 
+  it("honors remote T3CODE_RELEASE_BASE_URL override when downloading an archive", () => {
+    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-ssh-runner-mirror-"));
+    try {
+      const bin = NodePath.join(root, "bin");
+      NodeFS.mkdirSync(bin);
+      NodeFS.mkdirSync(NodePath.join(root, "home"));
+      NodeFS.writeFileSync(
+        NodePath.join(bin, "uname"),
+        '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n',
+        { mode: 0o755 },
+      );
+      NodeFS.writeFileSync(
+        NodePath.join(bin, "curl"),
+        "#!/bin/sh\necho 'curl: (22) 404' >&2\nexit 22\n",
+        { mode: 0o755 },
+      );
+      const runner = NodePath.join(root, "run-t3.sh");
+      NodeFS.writeFileSync(runner, SshTunnel.buildRemoteT3RunnerScript(ARCHIVE));
+      const result = NodeChildProcess.spawnSync("sh", [runner, "--version"], {
+        encoding: "utf8",
+        env: {
+          HOME: NodePath.join(root, "home"),
+          PATH: `${bin}:${process.env.PATH ?? ""}`,
+          T3CODE_RELEASE_BASE_URL: "https://mirror.example.test/t3-releases/",
+        },
+      });
+      assert.notEqual(result.status, 0);
+      assert.include(
+        result.stderr,
+        `https://mirror.example.test/t3-releases/v${ARCHIVE.archiveVersion}/SHA256SUMS`,
+      );
+      assert.notInclude(result.stderr, "https://github.com/pingdotgg/t3code/releases/download");
+    } finally {
+      NodeFS.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   // sha256sum and shasum escape a newline in a file name they print, so the home path has one.
   const checksumTools =
     NodeChildProcess.spawnSync("sh", ["-c", 'command -v "$1"', "sh", "shasum"]).status === 0

@@ -11,6 +11,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
+import { loadRemoteMirrorConfig } from "./sync-remote-runtime.mjs";
+
 const __dirname = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const repoRoot = NodePath.resolve(__dirname, "..");
 
@@ -40,6 +42,9 @@ function parseArgs(argv) {
       NodePath.join(NodeOS.homedir(), ".t3", "local-updates"),
     feedDirConfig: process.env.T3CODE_DESKTOP_LOCAL_UPDATE_DIR || DEFAULT_FEED_DIR_CONFIG,
     productName: process.env.T3CODE_DESKTOP_PRODUCT_NAME || DEFAULT_PRODUCT_NAME,
+    releaseBaseUrl: process.env.T3CODE_RELEASE_BASE_URL || undefined,
+    remoteMirrorConfig: process.env.T3CODE_REMOTE_MIRROR_CONFIG || undefined,
+    syncRemote: undefined,
     version: undefined,
     notes: undefined,
     skipBuild: false,
@@ -56,6 +61,14 @@ function parseArgs(argv) {
       args.feedDirConfig = next;
     } else if (arg === "--product-name" && argv[i + 1]) {
       args.productName = argv[++i];
+    } else if (arg === "--release-base-url" && argv[i + 1]) {
+      args.releaseBaseUrl = argv[++i];
+    } else if (arg === "--remote-mirror-config" && argv[i + 1]) {
+      args.remoteMirrorConfig = argv[++i];
+    } else if (arg === "--sync-remote") {
+      args.syncRemote = true;
+    } else if (arg === "--no-sync-remote") {
+      args.syncRemote = false;
     } else if (arg === "--version" && argv[i + 1]) {
       args.version = argv[++i];
     } else if (arg === "--notes" && argv[i + 1]) {
@@ -75,6 +88,9 @@ function parseArgs(argv) {
           "  --arch <arm64|x64>      Target architecture (default: host arch)",
           "  --feed-dir <path>       Local update feed directory (default: ~/.t3/local-updates)",
           "  --product-name <name>   Packaged macOS app name (default: t3 (Beta))",
+          "  --release-base-url <url> Mirror base URL baked into app-update.yml for SSH runtimes",
+          "  --remote-mirror-config <path> Remote mirror JSON path (default: ~/.t3/remote-mirror.json)",
+          "  --[no-]sync-remote      Build & publish matching Linux x64 runtime via sync-remote-runtime.mjs",
           "  --version <semver>      Explicit version (default: auto-increment <base>-local.<YYYYMMDD>.<n>)",
           "  --notes <markdown>      Custom release notes (default: recent git commits)",
           "  --skip-build            Pass --skip-build to build-desktop-artifact.ts",
@@ -148,15 +164,29 @@ function collectReleaseNotes(existingManifest) {
   return `- Local macOS build (${new Date().toISOString()})`;
 }
 
-function currentGitCommit() {
+function currentGitCommit(short = true) {
   try {
-    return NodeChildProcess.execFileSync("git", ["rev-parse", "--short=12", "HEAD"], {
+    const args = short ? ["rev-parse", "--short=12", "HEAD"] : ["rev-parse", "HEAD"];
+    return NodeChildProcess.execFileSync("git", args, {
       cwd: repoRoot,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
   } catch {
     return undefined;
+  }
+}
+
+function assertCleanWorktreeForRemoteSync() {
+  const status = NodeChildProcess.execFileSync("git", ["status", "--porcelain"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim();
+  if (status.length > 0) {
+    throw new Error(
+      "Working tree has uncommitted changes; commit and push before syncing remote Linux runtime (or pass --no-sync-remote).",
+    );
   }
 }
 
@@ -201,6 +231,25 @@ async function main() {
   const serverPkg = JSON.parse(
     NodeFS.readFileSync(NodePath.join(repoRoot, "apps", "server", "package.json"), "utf8"),
   );
+  const remoteMirror = loadRemoteMirrorConfig(options.remoteMirrorConfig);
+  const publishGitHubRelease =
+    typeof remoteMirror?.publishGitHubRelease === "boolean"
+      ? remoteMirror.publishGitHubRelease
+      : true;
+  const resolvedReleaseBaseUrl = (
+    options.releaseBaseUrl ||
+    (typeof remoteMirror?.releaseBaseUrl === "string" ? remoteMirror.releaseBaseUrl : undefined) ||
+    (publishGitHubRelease && typeof remoteMirror?.repo === "string" && remoteMirror.repo.trim()
+      ? `https://github.com/${remoteMirror.repo.trim()}/releases/download`
+      : undefined)
+  )?.trim();
+  const shouldSyncRemote =
+    options.syncRemote ??
+    Boolean(remoteMirror && remoteMirror.autoSyncOnPublish === true && remoteMirror.builderHost);
+  if (shouldSyncRemote) {
+    assertCleanWorktreeForRemoteSync();
+  }
+
   const existingManifest = readExistingManifest(options.feedDir);
   const version = options.version || computeNextLocalVersion(serverPkg.version, existingManifest);
   const outputDir = NodePath.join(repoRoot, "release-local");
@@ -225,6 +274,9 @@ async function main() {
     "--product-name",
     options.productName,
   ];
+  if (resolvedReleaseBaseUrl) {
+    buildArgs.push("--release-base-url", resolvedReleaseBaseUrl);
+  }
   if (options.skipBuild) buildArgs.push("--skip-build");
   if (options.verbose) buildArgs.push("--verbose");
 
@@ -246,6 +298,35 @@ async function main() {
     throw new Error(`Expected packaged zip not found: ${builtZipPath}`);
   }
 
+  const commit = currentGitCommit(true);
+  const fullCommit = currentGitCommit(false);
+
+  if (shouldSyncRemote) {
+    console.log("");
+    console.log(
+      `[local-update] Syncing remote Linux x64 runtime mirror for ${version} before exposing desktop update...`,
+    );
+    const syncArgs = [
+      NodePath.join(repoRoot, "scripts", "sync-remote-runtime.mjs"),
+      "--version",
+      version,
+      ...(fullCommit ? ["--ref", fullCommit] : []),
+      ...(resolvedReleaseBaseUrl ? ["--release-base-url", resolvedReleaseBaseUrl] : []),
+      ...(options.remoteMirrorConfig ? ["--config", options.remoteMirrorConfig] : []),
+    ];
+    const syncResult = NodeChildProcess.spawnSync(process.execPath, syncArgs, {
+      cwd: repoRoot,
+      stdio: "inherit",
+      env: process.env,
+    });
+    if (syncResult.status !== 0) {
+      await NodeFSP.rm(outputDir, { recursive: true, force: true }).catch(() => undefined);
+      throw new Error(
+        `Remote runtime sync failed with exit code ${String(syncResult.status)}; local update feed was left untouched.`,
+      );
+    }
+  }
+
   await NodeFSP.mkdir(options.feedDir, { recursive: true });
   const targetZipPath = NodePath.join(options.feedDir, zipName);
   await NodeFSP.copyFile(builtZipPath, targetZipPath);
@@ -260,7 +341,6 @@ async function main() {
     sha256File(targetZipPath),
     NodeFSP.stat(targetZipPath),
   ]);
-  const commit = currentGitCommit();
   const manifest = {
     version,
     releaseDate: new Date().toISOString(),

@@ -483,6 +483,10 @@ fi
 # Self-contained release archive: no Node, npm, or compiler on the remote.
 # Unpacked into the pinned-runtime layout so \`t3 service install\` reuses it.
 T3_RELEASE_BASE_URL=@@T3_RELEASE_BASE_URL@@
+if [ -n "\${T3CODE_RELEASE_BASE_URL:-}" ]; then
+  T3_RELEASE_BASE_URL="$T3CODE_RELEASE_BASE_URL"
+fi
+T3_RELEASE_BASE_URL="\${T3_RELEASE_BASE_URL%/}"
 T3_RUNTIME_DIR="$HOME/.t3/runtime/versions/$T3_ARCHIVE_VERSION"
 t3_runtime_ready() {
   [ -x "$T3_RUNTIME_DIR/t3" ] && [ "$(cat "$T3_RUNTIME_DIR/.install-complete" 2>/dev/null)" = "$T3_ARCHIVE_VERSION" ]

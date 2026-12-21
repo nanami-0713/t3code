@@ -23,6 +23,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
@@ -72,6 +73,52 @@ export class DesktopSshEnvironment extends Context.Service<
 export interface DesktopSshEnvironmentLayerOptions {
   readonly resolveCliRunner?: Effect.Effect<SshTunnel.RemoteT3RunnerOptions>;
   readonly resolveLauncherId?: Effect.Effect<string | null>;
+}
+
+export function parseAppUpdateReleaseBaseUrl(raw: string): string | undefined {
+  for (const line of raw.split(/\r?\n/u)) {
+    const match = /^releaseBaseUrl:\s*(.+)$/.exec(line.trim());
+    if (match?.[1]) {
+      const value = match[1]
+        .trim()
+        .replace(/^["']|["']$/gu, "")
+        .trim();
+      if (value.length > 0) return value;
+    }
+  }
+  return undefined;
+}
+
+export const readAppUpdateReleaseBaseUrl = Effect.fn("desktop.ssh.readAppUpdateReleaseBaseUrl")(
+  function* (filePath: string) {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const raw = yield* fileSystem.readFileString(filePath);
+    return parseAppUpdateReleaseBaseUrl(raw);
+  },
+  Effect.orElseSucceed(() => undefined),
+);
+
+export function resolveDesktopSshCliRunner(input: {
+  readonly isDevelopment: boolean;
+  readonly devRemoteT3ServerEntryPath: Option.Option<string>;
+  readonly appVersion: string;
+  readonly nodeEngineRange: string;
+  readonly configuredReleaseBaseUrl?: string | undefined;
+  readonly appUpdateReleaseBaseUrl?: string | undefined;
+}): SshTunnel.RemoteT3RunnerOptions {
+  const devRemoteEntryPath = Option.getOrUndefined(input.devRemoteT3ServerEntryPath);
+  if (input.isDevelopment && devRemoteEntryPath !== undefined) {
+    return {
+      nodeScriptPath: devRemoteEntryPath,
+      nodeEngineRange: input.nodeEngineRange,
+    };
+  }
+  const releaseBaseUrl =
+    input.configuredReleaseBaseUrl?.trim() || input.appUpdateReleaseBaseUrl?.trim() || undefined;
+  return {
+    archiveVersion: input.appVersion,
+    ...(releaseBaseUrl !== undefined ? { releaseBaseUrl } : {}),
+  };
 }
 
 // Remote servers record this ID as their owner, so it has to outlive restarts,

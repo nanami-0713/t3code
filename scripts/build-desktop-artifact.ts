@@ -190,6 +190,7 @@ interface BuildCliInput {
   readonly mockUpdateServerPort: Option.Option<number>;
   readonly wslRuntime: Option.Option<string>;
   readonly localUpdateDir?: Option.Option<string>;
+  readonly releaseBaseUrl?: Option.Option<string>;
   readonly productName?: Option.Option<string>;
 }
 
@@ -963,6 +964,7 @@ interface ResolvedBuildOptions {
   readonly mockUpdateServerPort: number | undefined;
   readonly wslRuntime: string | undefined;
   readonly localUpdateDir?: string | undefined;
+  readonly releaseBaseUrl?: string | undefined;
   readonly productName?: string | undefined;
 }
 
@@ -1659,6 +1661,7 @@ const BuildEnvConfig = Config.all({
   mockUpdateServerPort: Config.String("T3CODE_DESKTOP_MOCK_UPDATE_SERVER_PORT").pipe(Config.option),
   wslRuntime: Config.String("T3CODE_DESKTOP_WSL_RUNTIME").pipe(Config.option),
   localUpdateDir: Config.String("T3CODE_DESKTOP_LOCAL_UPDATE_DIR").pipe(Config.option),
+  releaseBaseUrl: Config.String("T3CODE_RELEASE_BASE_URL").pipe(Config.option),
   productName: Config.String("T3CODE_DESKTOP_PRODUCT_NAME").pipe(Config.option),
 });
 
@@ -1756,6 +1759,10 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
     Option.getOrUndefined(input.localUpdateDir ?? Option.none()) ??
     Option.getOrUndefined(env.localUpdateDir);
   const localUpdateDir = rawLocalUpdateDir?.trim() ? rawLocalUpdateDir.trim() : undefined;
+  const rawReleaseBaseUrl =
+    Option.getOrUndefined(input.releaseBaseUrl ?? Option.none()) ??
+    Option.getOrUndefined(env.releaseBaseUrl);
+  const releaseBaseUrl = rawReleaseBaseUrl?.trim() ? rawReleaseBaseUrl.trim() : undefined;
   const rawProductName =
     Option.getOrUndefined(input.productName ?? Option.none()) ??
     Option.getOrUndefined(env.productName);
@@ -1775,6 +1782,7 @@ export const resolveBuildOptions = Effect.fn("resolveBuildOptions")(function* (
     mockUpdateServerPort,
     wslRuntime,
     ...(localUpdateDir !== undefined ? { localUpdateDir } : {}),
+    ...(releaseBaseUrl !== undefined ? { releaseBaseUrl } : {}),
     ...(productName !== undefined ? { productName } : {}),
   } satisfies ResolvedBuildOptions;
 });
@@ -3978,9 +3986,16 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   };
 
   if (options.platform === "mac" && options.localUpdateDir !== undefined) {
+    const localUpdateLines = [
+      "provider: local-dir",
+      `dir: ${options.localUpdateDir}`,
+      ...(options.releaseBaseUrl !== undefined
+        ? [`releaseBaseUrl: ${options.releaseBaseUrl}`]
+        : []),
+    ];
     yield* fs.writeFileString(
       path.join(stageAppDir, "local-app-update.yml"),
-      `provider: local-dir\ndir: ${options.localUpdateDir}\n`,
+      `${localUpdateLines.join("\n")}\n`,
     );
   }
 
@@ -4287,6 +4302,12 @@ const buildDesktopArtifactCli = Command.make("build-desktop-artifact", {
   localUpdateDir: Flag.String("local-update-dir").pipe(
     Flag.withDescription(
       "Local macOS update feed directory baked into app-update.yml (env: T3CODE_DESKTOP_LOCAL_UPDATE_DIR).",
+    ),
+    Flag.optional,
+  ),
+  releaseBaseUrl: Flag.String("release-base-url").pipe(
+    Flag.withDescription(
+      "CLI release mirror base URL baked into local app-update.yml for SSH remote installs (env: T3CODE_RELEASE_BASE_URL).",
     ),
     Flag.optional,
   ),
