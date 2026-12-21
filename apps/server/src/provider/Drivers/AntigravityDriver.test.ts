@@ -85,6 +85,9 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       readonly initialMode?: string;
       readonly usageStdout?: string;
       readonly usageExitCode?: number;
+      readonly codeLoginStdout?: string;
+      readonly codeLoginReadStdinTo?: string;
+      readonly codeLoginExitCode?: number;
     } = {},
   ) {
     const directory = path.join(root, name);
@@ -103,6 +106,20 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
             `printf '%s\\n' 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.' >&2`,
             "exit 1",
           ];
+    const loginScript =
+      options.codeLoginStdout !== undefined || options.codeLoginExitCode !== undefined
+        ? [
+            ...(options.codeLoginStdout !== undefined
+              ? [`printf '%s\\n' ${shellQuote(options.codeLoginStdout)}`]
+              : []),
+            ...(options.codeLoginReadStdinTo !== undefined
+              ? [
+                  `IFS= read -r received_code && printf '%s' "$received_code" > ${shellQuote(options.codeLoginReadStdinTo)}`,
+                ]
+              : []),
+            `exit ${options.codeLoginExitCode ?? 0}`,
+          ]
+        : undefined;
     yield* fs.writeFileString(
       executablePath,
       [
@@ -111,6 +128,13 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
         '  if [ "$arg" = "usage" ]; then',
         ...usageScript.map((line) => `    ${line}`),
         "  fi",
+        ...(loginScript
+          ? [
+              '  if [ "$arg" = "--login" ]; then',
+              ...loginScript.map((line) => `    ${line}`),
+              "  fi",
+            ]
+          : []),
         "done",
         ...(options.loginRequired
           ? [`printf '%s\\n' ${shellQuote(ANTIGRAVITY_AUTH_STDOUT_PREFIX + authorizationUrl)}`]
@@ -159,6 +183,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     forceFileStorage: string | undefined;
     credentialKeys: ReadonlyArray<string>;
     geminiApiKey: string | undefined;
+    display: string | undefined;
+    waylandDisplay: string | undefined;
     tempDirectory: string | undefined;
     handle: ChildProcessSpawner.ChildProcessHandle;
   }> = [];
@@ -216,6 +242,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
           blockedCredentialKeys.has(key.toUpperCase()),
         ),
         geminiApiKey: env("GEMINI_API_KEY"),
+        display: env("DISPLAY"),
+        waylandDisplay: env("WAYLAND_DISPLAY"),
         tempDirectory:
           environment.ANTIGRAVITY_HARNESS_PATH === undefined ? undefined : env("TMPDIR"),
         handle,
@@ -239,6 +267,8 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
       { name: "GEMINI_HOME", value: "/must-not-be-used" },
       { name: "ANTIGRAVITY_HARNESS_PATH", value: "/must-not-be-used" },
       { name: "BROWSER", value: "must-not-run" },
+      { name: "DISPLAY", value: ":99" },
+      { name: "WAYLAND_DISPLAY", value: "wayland-99" },
     ].map((variable) => ({ ...variable, sensitive: false })),
   }).pipe(
     Effect.provide(layerInstallation),
@@ -267,6 +297,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
     makeExecutable,
     fs,
     path,
+    root,
     profileDirectory,
     directories,
     instancePath,
@@ -658,6 +689,133 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
             : (yield* nextLimits)[0]?.usageLimits;
         expect(limits?.unavailable).toBeUndefined();
         expect(limits?.windows.some((window) => window.id === "gemini-5h")).toBe(true);
+        yield* h.assertClosed;
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "runs agy acp --login with stripped display env, pipes the code to stdin, and authenticates a fresh ACP session",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const owner = "driver-code-login-owner";
+        const loginUrl =
+          "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=driver-state";
+        const receivedCodeFile = h.path.join(h.root, "received-code.txt");
+        h.controls.selected = {
+          ...(yield* h.makeExecutable("runtime cli code-login", {
+            codeLoginStdout: loginUrl,
+            codeLoginReadStdinTo: receivedCodeFile,
+            codeLoginExitCode: 0,
+          })),
+          harnessPath: null,
+        };
+        const auth = h.instance.auth;
+        if (!auth?.respond) return yield* Effect.die("Antigravity auth respond is missing.");
+
+        const started = yield* auth.start(owner);
+        const waiting = yield* auth.subscribe(owner).pipe(
+          Stream.filter((state) => state.phase === "waiting"),
+          Stream.runHead,
+        );
+        expect(waiting._tag).toBe("Some");
+        if (waiting._tag !== "Some") return;
+        expect(waiting.value.authorizationUrl).toBe(loginUrl);
+        expect(waiting.value.interaction?.type).toBe("credentials");
+
+        yield* auth.respond(owner, {
+          instanceId: h.instance.instanceId,
+          flowId: started.flowId!,
+          interactionId: started.flowId!,
+          response: { type: "credentials", values: { code: "4/0Ab-driver-code" } },
+        });
+        const succeeded = yield* auth.subscribe(owner).pipe(
+          Stream.filter((state) => state.phase === "succeeded" || state.phase === "failed"),
+          Stream.runHead,
+        );
+        expect(succeeded._tag).toBe("Some");
+        if (succeeded._tag === "Some") {
+          expect(succeeded.value.phase).toBe("succeeded");
+        }
+        expect(yield* h.fs.readFileString(receivedCodeFile)).toBe("4/0Ab-driver-code");
+        const loginLaunch = h.launches.find((launch) => launch.args.includes("--login"));
+        expect(loginLaunch).toBeDefined();
+        expect(loginLaunch?.display).toBeUndefined();
+        expect(loginLaunch?.waylandDisplay).toBeUndefined();
+        yield* h.assertClosed;
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "falls back to ACP authentication when agy acp --login exits non-zero without a link",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const owner = "driver-unified-session-owner";
+        h.controls.selected = {
+          ...(yield* h.makeExecutable("runtime cli unified-session", {
+            codeLoginStdout: "unified Google session is active; run 'agy login' to sign in again",
+            codeLoginExitCode: 1,
+          })),
+          harnessPath: null,
+        };
+        const auth = h.instance.auth;
+        if (!auth) return yield* Effect.die("Antigravity auth is missing.");
+
+        yield* auth.start(owner);
+        const settled = yield* auth.subscribe(owner).pipe(
+          Stream.filter((state) => state.phase === "succeeded" || state.phase === "failed"),
+          Stream.runHead,
+        );
+        expect(settled._tag).toBe("Some");
+        if (settled._tag === "Some") {
+          expect(settled.value.phase).toBe("succeeded");
+        }
+        expect(h.launches.some((launch) => launch.args.includes("--login"))).toBe(true);
+        yield* h.assertClosed;
+      }),
+  );
+
+  it.effect.skipIf(windowsHost)(
+    "fails sign-in when agy acp --login exits non-zero after presenting a link",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness();
+        const owner = "driver-code-login-fail-owner";
+        const loginUrl =
+          "https://accounts.google.com/o/oauth2/auth?response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=driver-fail-state";
+        const receivedCodeFile = h.path.join(h.root, "received-fail-code.txt");
+        h.controls.selected = {
+          ...(yield* h.makeExecutable("runtime cli code-login-fail", {
+            codeLoginStdout: loginUrl,
+            codeLoginReadStdinTo: receivedCodeFile,
+            codeLoginExitCode: 1,
+          })),
+          harnessPath: null,
+        };
+        const auth = h.instance.auth;
+        if (!auth?.respond) return yield* Effect.die("Antigravity auth respond is missing.");
+
+        const started = yield* auth.start(owner);
+        yield* auth.subscribe(owner).pipe(
+          Stream.filter((state) => state.phase === "waiting"),
+          Stream.runHead,
+        );
+        yield* auth.respond(owner, {
+          instanceId: h.instance.instanceId,
+          flowId: started.flowId!,
+          interactionId: started.flowId!,
+          response: { type: "credentials", values: { code: "4/0Ab-rejected" } },
+        });
+        const settled = yield* auth.subscribe(owner).pipe(
+          Stream.filter((state) => state.phase === "succeeded" || state.phase === "failed"),
+          Stream.runHead,
+        );
+        expect(settled._tag).toBe("Some");
+        if (settled._tag === "Some") {
+          expect(settled.value.phase).toBe("failed");
+          expect(settled.value.message).toContain("could not finish Google sign-in");
+        }
         yield* h.assertClosed;
       }),
   );
